@@ -402,4 +402,9 @@ mise run check
 cargo package --locked
 ```
 
+For a release, update the package version and lockfile, commit the changes,
+and push a tag prefixed with `v` that matches the package version. The Release
+workflow runs the checks, publishes to crates.io using Trusted Publishing, and
+creates the GitHub release. Run the workflow manually to verify authentication.
+
 Licensed under MIT. See `LICENSE`.
