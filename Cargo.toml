@@ -1,0 +1,42 @@
+[package]
+name = "cargo-license-notices"
+version = "0.1.0"
+categories = ["development-tools::cargo-plugins", "command-line-utilities"]
+edition = "2024"
+keywords = ["license", "notice", "cargo", "copyright"]
+license = "MIT"
+repository = "https://github.com/naviapps/cargo-license-notices"
+rust-version = "1.99.1"
+description = "Collect original license notices for Rust dependencies and compiler runtimes"
+
+[features]
+default = ["cli"]
+cli = ["dep:clap"]
+
+[[bin]]
+name = "cargo-license-notices"
+required-features = ["cli"]
+
+[dependencies]
+cargo-util-schemas = "0.15"
+cargo_metadata = "0.23.1"
+caseless = "0.2.2"
+clap = { version = "4.6.10", features = ["derive"], optional = true }
+flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
+hex = "0.4"
+percent-encoding = "2.3.2"
+semver = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.11"
+tar = { version = "0.4.47", default-features = false }
+tempfile = "3.27"
+toml = { version = "1.2", default-features = false, features = ["parse", "serde"] }
+unicode-normalization = "0.1.26"
+url = "2.5.9"
+
+[target.'cfg(any(target_os = "linux", target_os = "macos"))'.dependencies]
+rustix = { version = "1.1.7", features = ["fs"] }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.101", features = ["Win32_Storage_FileSystem"] }

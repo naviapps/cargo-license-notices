@@ -1,0 +1,37 @@
+name: Check
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: check-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  check:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, xcode-27, windows-2025]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: jdx/mise-action@409a78585f16b1cb5a75497118d8054c35839b01 # v5.6.2
+        with:
+          version: "2026.12.15"
+          cache: false
+          add_shims_to_path: false
+      - run: mise run check
+      - if: runner.os == 'Linux'
+        run: mise exec -- cargo package --locked
+      - if: runner.os == 'Linux'
+        run: mise exec -- rustup toolchain install 1.99.1 --profile minimal
+      - if: runner.os == 'Linux'
+        run: mise exec -- cargo +1.99.1 test --locked
+      - if: runner.os == 'Linux'
+        run: mise exec -- cargo +1.99.1 test --locked --no-default-features
