@@ -14,10 +14,10 @@ uses system Git for Git dependencies. Supports macOS, Linux and Windows.
 cargo install --locked cargo-license-notices
 ```
 
-To install a specific Git revision, replace `REVISION` with the full commit ID.
+Install the tagged release directly from Git with Cargo.
 
 ```sh
-cargo install --locked --git https://github.com/naviapps/cargo-license-notices.git --rev REVISION
+cargo install --locked --git https://github.com/naviapps/cargo-license-notices.git --tag v0.1.0
 ```
 
 From a local checkout, run `cargo install --locked --path .`.
