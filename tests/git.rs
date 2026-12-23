@@ -795,13 +795,14 @@ license-file='legal\terms'
 
 #[test]
 fn skips_unusable_implicit_workspace_manifests() {
-    for (case, target) in [
+    const CASES: &[(&str, Option<&str>)] = &[
         #[cfg(unix)]
         ("dangling manifest", Some("missing")),
         ("manifest directory", None),
         #[cfg(unix)]
         ("cyclic manifest", Some("Cargo.toml")),
-    ] {
+    ];
+    for &(case, target) in CASES {
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path();
         let source = root.join("source");
