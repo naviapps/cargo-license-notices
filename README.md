@@ -3,7 +3,12 @@
 Collect original license, copyright and notice files for Rust software from
 dependencies selected by a Cargo build or Cargo metadata. Preserve bytes from
 checksummed registry archives and pinned Git commits, optionally include Rust
-compiler notices, and generate a deterministic manifest of their origins.
+runtime notices, and generate a deterministic manifest of their origins.
+
+Supply your workspace's own notices and any non-Cargo notices separately.
+To include Rust's release notices and the standard library's copyright notice,
+prepare the [Rust runtime files](#rust-runtime) and pass `--runtime` to both
+`collect` and `check`.
 
 ## Install
 
@@ -30,6 +35,8 @@ From your Cargo workspace, prepare the locked dependency cache and collect notic
 for an actual distribution build. If `Cargo.lock` is absent, run
 `cargo generate-lockfile` first. Lockfile versions 3 and 4 are supported.
 
+`collect` atomically creates a new directory and fails if it already exists.
+
 ```sh
 cargo fetch --locked
 cargo build --locked --offline --release --message-format=json > cargo-build.json
@@ -37,10 +44,42 @@ cargo license-notices collect --build-messages cargo-build.json --output notices
 cargo license-notices check --build-messages cargo-build.json --output notices
 ```
 
-`collect` atomically creates a new directory. Use `check` without `--output`
-to verify selected source notices, or `check --output` to compare an existing
-snapshot. Repeat the same options for selection, Cargo configuration, supplements
-and runtime verification. Both commands use locked, offline Cargo metadata.
+Pass the same feature flags to `build`, `collect` and `check` so Cargo metadata
+includes the optional dependencies you built. See [Match the build](#match-the-build).
+
+If you see `Missing original notices for …`, a package's `license` expression
+alone is insufficient. For registry packages, use [`--supplements`](#supplemental-registry-notices)
+to select a file or byte range in the archive or supply a reviewed upstream original.
+
+### CI checks
+
+In CI, save `cargo-build.json` from the successful build that produced the
+binary you distribute. Messages from an earlier build can still match a saved
+snapshot even when the new binary uses different features.
+
+Both `collect` and `check` use locked, offline Cargo metadata. Repeat the same
+selection, Cargo configuration, supplement and runtime options used for collection.
+
+```sh
+cargo license-notices check --build-messages cargo-build.json
+```
+
+This verifies that the selected source notices can be collected. Add
+`--output notices` to also compare them against the saved snapshot.
+
+### Review a snapshot update
+
+If `check --output` reports a difference, collect a fresh snapshot alongside
+`notices/` using the same build messages and options.
+
+```sh
+cargo license-notices collect --build-messages cargo-build.json --output notices-new
+```
+
+Compare `notices/` with `notices-new/` for missing, extra or changed files.
+If `manifest.json` differs, review the [manifest fields](#output) in order.
+
+### Build message format
 
 Supply complete UTF-8 JSON lines from successful builds (an initial BOM is
 accepted). On Windows, use PowerShell 7.4 or later or Command Prompt to redirect
@@ -90,13 +129,14 @@ Cargo configuration files are read as usual. Cargo does not forward global
 or `--config PATH` to `collect` and `check`, matching the overrides used to
 generate the lockfile, fetch dependencies and build.
 For example, with `release.toml`, run `cargo --config release.toml generate-lockfile`
-first if the lockfile is absent. Then use the same configuration throughout.
+first if the lockfile is absent. This example also enables the project's
+`sqlite` feature for the build and both notice commands.
 
 ```sh
 cargo --config release.toml fetch --locked
-cargo --config release.toml build --locked --offline --release --message-format=json > configured-build.json
-cargo license-notices collect --config release.toml --build-messages configured-build.json --output configured-notices
-cargo license-notices check --config release.toml --build-messages configured-build.json --output configured-notices
+cargo --config release.toml build --locked --offline --release -F sqlite --message-format=json > configured-build.json
+cargo license-notices collect --config release.toml -F sqlite --build-messages configured-build.json --output configured-notices
+cargo license-notices check --config release.toml -F sqlite --build-messages configured-build.json --output configured-notices
 ```
 
 Run `cargo license-notices collect --help` or `cargo license-notices check --help`
@@ -120,9 +160,10 @@ notices/
   runtime/provenance.json
 ```
 
-`manifest.json` sets `schema_version` to `1` and records the following information.
+`manifest.json` sets `schema_version` to `1`. When reviewing a snapshot update,
+compare these fields in order.
 
-- `lock_sha256` is the SHA-256 of Cargo.lock.
+- `lock_sha256` is the SHA-256 of `Cargo.lock`. Even a whitespace change alters it.
 - `packages` contains selected remote packages, with their exact locked `identity`
   (`name`, `version` and `source`), archive `checksum` where applicable, and
   `notices` entries with `path` and `origin`.
