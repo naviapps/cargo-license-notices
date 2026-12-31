@@ -2,7 +2,7 @@
 
 mod common;
 
-use cargo_license_notices::{Manifest, read_build_artifacts};
+use cargo_license_notices::{SnapshotManifest, read_build_artifacts};
 use cargo_metadata::{Message, Metadata};
 use common::{cargo_command, git, successful, write_fixture};
 use sha2::{Digest, Sha256};
@@ -205,7 +205,7 @@ fn collects_a_locked_cargo_build_and_detects_changed_notices() {
                 "check",
                 "--build-messages",
                 build_messages,
-                "--output",
+                "--snapshot",
                 &output,
             ]));
         }
@@ -222,7 +222,7 @@ fn collects_a_locked_cargo_build_and_detects_changed_notices() {
         assert!(error.contains("--manifest-path"));
         assert!(error.contains("--features or --all-features"));
         assert!(!error.contains(dependency_url.as_str()));
-        let inventory: Manifest =
+        let inventory: SnapshotManifest =
             serde_json::from_slice(&fs::read(project.join(&output).join("manifest.json")).unwrap())
                 .unwrap();
         let locked_sources = lock["package"]
@@ -282,10 +282,10 @@ fn collects_a_locked_cargo_build_and_detects_changed_notices() {
             "check",
             "--build-messages",
             "build-ref.json",
-            "--output",
+            "--snapshot",
             &ref_output,
         ]));
-        let inventory: Manifest = serde_json::from_slice(
+        let inventory: SnapshotManifest = serde_json::from_slice(
             &fs::read(project.join(&ref_output).join("manifest.json")).unwrap(),
         )
         .unwrap();
@@ -319,7 +319,7 @@ fn collects_a_locked_cargo_build_and_detects_changed_notices() {
             "check",
             "--build-messages",
             "build.json",
-            "--output",
+            "--snapshot",
             &output,
         ]));
 
@@ -339,7 +339,7 @@ fn collects_a_locked_cargo_build_and_detects_changed_notices() {
                 "build.json",
                 "--build-messages",
                 "build-alias.json",
-                "--output",
+                "--snapshot",
                 &output,
             ]));
         }
@@ -351,7 +351,7 @@ fn collects_a_locked_cargo_build_and_detects_changed_notices() {
         assert_eq!(fs::read(&notice).unwrap(), original);
         fs::write(notice, b"Changed").unwrap();
         assert!(
-            !cargo(&["license-notices", "check", "--output", &output])
+            !cargo(&["license-notices", "check", "--snapshot", &output])
                 .status
                 .success()
         );
@@ -453,7 +453,7 @@ fn collects_a_build_with_cargo_config_overrides() {
         "patch.toml",
         "--config",
         &branch,
-        "--output",
+        "--snapshot",
         "notices",
     ]));
     let messages = successful(cargo(&[
@@ -489,7 +489,7 @@ fn collects_a_build_with_cargo_config_overrides() {
         } else {
             "x86_64-pc-windows-msvc"
         },
-        "--output",
+        "--snapshot",
         "notices",
     ]));
     assert_eq!(
@@ -497,4 +497,147 @@ fn collects_a_build_with_cargo_config_overrides() {
         b"Patched terms"
     );
     assert_eq!(fs::read(project.join("Cargo.lock")).unwrap(), lock);
+}
+
+#[test]
+fn metadata_selection_follows_the_requested_members_and_runtime_edges() {
+    let temp = tempfile::tempdir().unwrap();
+    let git_config = temp.path().join("gitconfig");
+    write_fixture(&git_config, b"");
+    let dependency = temp.path().join("dependency");
+    write_fixture(
+        dependency.join("Cargo.toml"),
+        "[workspace]\nmembers=['*-dep']\n",
+    );
+    for name in ["normal-dep", "build-dep", "dev-dep", "tool-dep"] {
+        let directory = dependency.join(name);
+        write_fixture(
+            directory.join("Cargo.toml"),
+            format!("[package]\nname='{name}'\nversion='1.0.0'\nedition='2024'\n"),
+        );
+        write_fixture(directory.join("src/lib.rs"), "");
+        write_fixture(directory.join("LICENSE"), name);
+    }
+    git(&dependency, &["init", "-q", "--template="]);
+    git(&dependency, &["add", "."]);
+    git(&dependency, &["commit", "-qm", "fixture"]);
+
+    let project = temp.path().join("project");
+    let url = common::file_url(&dependency);
+    write_fixture(
+        project.join("Cargo.toml"),
+        "[workspace]\nresolver='3'\nmembers=['app','tool']\ndefault-members=['app']\n",
+    );
+    for (name, dependencies) in [
+        (
+            "app",
+            format!(
+                "[dependencies]\nnormal-dep={{git='{url}'}}\n\
+                 tool-dep={{git='{url}',optional=true}}\n\
+                 [build-dependencies]\nbuild-dep={{git='{url}'}}\n\
+                 [dev-dependencies]\ndev-dep={{git='{url}'}}\n"
+            ),
+        ),
+        (
+            "tool",
+            format!("[dependencies]\ntool-dep={{git='{url}'}}\n"),
+        ),
+    ] {
+        write_fixture(
+            project.join(name).join("Cargo.toml"),
+            format!("[package]\nname='{name}'\nversion='1.0.0'\nedition='2024'\n{dependencies}"),
+        );
+        write_fixture(project.join(name).join("src/lib.rs"), "");
+    }
+    let cargo_home = temp.path().join("cargo-home");
+    let cargo = |args: &[&str]| {
+        fixture_cargo(&project, &cargo_home, &git_config)
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    successful(cargo(&["fetch"]));
+    let app = ["build-dep", "normal-dep"].as_slice();
+    let all = ["build-dep", "normal-dep", "tool-dep"].as_slice();
+    for (index, (selection, expected)) in [
+        ([].as_slice(), app),
+        (&["-p", "tool"], &["tool-dep"]),
+        (&["-p", "app", "-p", "tool"], all),
+        (&["--workspace"], all),
+        (&["--all-features"], all),
+        (&["--workspace", "--exclude", "tool"], app),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let output = format!("notices-{index}");
+        let mut args = vec!["license-notices", "collect", "--output", &output];
+        args.extend(selection);
+        successful(cargo(&args));
+        let manifest: SnapshotManifest =
+            serde_json::from_slice(&fs::read(project.join(&output).join("manifest.json")).unwrap())
+                .unwrap();
+        let names: Vec<_> = manifest
+            .packages
+            .iter()
+            .map(|package| package.identity.name.as_str())
+            .collect();
+        assert_eq!(names, expected, "{selection:?}");
+    }
+    for selection in [
+        ["-p", "missing"].as_slice(),
+        &["--workspace", "--exclude", "missing"],
+        &["--supplements", "missing"],
+    ] {
+        let mut args = vec!["license-notices", "check"];
+        args.extend(selection);
+        let failure = cargo(&args);
+        assert!(!failure.status.success());
+        assert!(String::from_utf8_lossy(&failure.stderr).contains("missing"));
+    }
+
+    // Reports say what was compared.
+    let available = successful(cargo(&["license-notices", "check"]));
+    assert_eq!(
+        String::from_utf8(available).unwrap(),
+        "Notices available: 2 files for 2 packages. No snapshot compared.\n"
+    );
+    let outside = |cargo_home: &Path| {
+        fixture_cargo(temp.path(), cargo_home, &git_config)
+            .args(["license-notices", "check"])
+            .args(["--manifest-path", "project/Cargo.toml"])
+            .args(["--snapshot", "project/notices-0"])
+            .output()
+            .unwrap()
+    };
+    let matches = successful(outside(&cargo_home));
+    // An empty cache must fail instead of being filled.
+    assert!(!outside(&temp.path().join("empty-home")).status.success());
+    assert_eq!(
+        String::from_utf8(matches).unwrap(),
+        "Snapshot matches: 2 files for 2 packages.\n"
+    );
+
+    let messages = successful(cargo(&[
+        "build",
+        "--locked",
+        "--offline",
+        "-p",
+        "tool",
+        "--message-format=json-render-diagnostics",
+    ]));
+    write_fixture(project.join("build.json"), messages);
+    let check = fixture_cargo(&project, &cargo_home, &git_config)
+        .args([
+            "license-notices",
+            "check",
+            "--build-messages",
+            "-",
+            "--snapshot",
+            "notices-1",
+        ])
+        .stdin(fs::File::open(project.join("build.json")).unwrap())
+        .output()
+        .unwrap();
+    successful(check);
 }

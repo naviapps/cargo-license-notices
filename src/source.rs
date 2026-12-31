@@ -22,7 +22,7 @@ pub(crate) fn strip_output_newline(output: &str) -> &str {
     output.strip_suffix('\n').unwrap_or(output)
 }
 
-pub(crate) fn hex_digest(value: &str, length: usize) -> bool {
+pub(crate) fn is_hex_digest(value: &str, length: usize) -> bool {
     value.len() == length
         && value
             .bytes()
@@ -30,7 +30,7 @@ pub(crate) fn hex_digest(value: &str, length: usize) -> bool {
 }
 
 pub(crate) fn is_git_revision(value: &str) -> bool {
-    hex_digest(value, 40) || hex_digest(value, 64)
+    is_hex_digest(value, 40) || is_hex_digest(value, 64)
 }
 
 pub(crate) fn check_relative_path(path: &str) -> Result<()> {
@@ -40,7 +40,7 @@ pub(crate) fn check_relative_path(path: &str) -> Result<()> {
             || part.contains(['\\', ':'])
             || part.chars().any(char::is_control)
     }) {
-        return Err("Unsafe relative notice path".into());
+        return Err(format!("Unsafe relative notice path: {path:?}").into());
     }
     Ok(())
 }
@@ -213,8 +213,15 @@ pub(crate) fn is_link(metadata: &Metadata) -> bool {
 pub(crate) fn read_regular(path: &Path, maximum: u64) -> Result<Vec<u8>> {
     let read_error = |error| format!("Cannot read notice file {}: {error}", path.display());
     let metadata = path.symlink_metadata().map_err(read_error)?;
-    if !metadata.is_file() || is_link(&metadata) || metadata.len() > maximum {
-        return Err(format!("Expected a bounded regular file: {}", path.display()).into());
+    if !metadata.is_file() || is_link(&metadata) {
+        return Err(format!("Expected a regular file: {}", path.display()).into());
+    }
+    if metadata.len() > maximum {
+        return Err(format!(
+            "File exceeds the expected {maximum} bytes: {}",
+            path.display()
+        )
+        .into());
     }
     let file = File::open(path).map_err(read_error)?;
     let opened = file.metadata().map_err(read_error)?;

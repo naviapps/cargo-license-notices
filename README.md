@@ -1,257 +1,194 @@
 # Cargo License Notices
 
-Collect original license, copyright and notice files for Rust software from
-dependencies selected by a Cargo build or Cargo metadata. Preserve bytes from
-checksummed registry archives and pinned Git commits, optionally include Rust
-runtime notices, and generate a deterministic manifest of their origins.
+Collect the original license, copyright and notice files of the Rust
+dependencies you distribute.
 
-Supply your workspace's own notices and any non-Cargo notices separately.
-To include Rust's release notices and the standard library's copyright notice,
-prepare the [Rust runtime files](#rust-runtime) and pass `--runtime` to both
-`collect` and `check`.
+- **What you built.** Select packages from the messages of the real build, or
+  from Cargo metadata.
+- **Original bytes.** Read checksummed registry archives and pinned Git commits
+  offline, never the unpacked sources. A license expression is not a substitute.
+- **No silent gaps.** A package without its own notice fails the run. Every such
+  package is listed.
+- **Checked in CI.** A deterministic snapshot records the origin and digest of
+  each file, and `check` names every difference.
+
+Your workspace's own notices and those of non-Cargo components are up to you.
+Notices for Rust itself are [optional](#rust-runtime).
 
 ## Install
-
-Building or installing requires Rust 1.99.1 or later and Cargo. Collection also
-uses system Git for Git dependencies. Supports macOS, Linux and Windows.
 
 ```sh
 cargo install --locked cargo-license-notices
 ```
 
-Install the current Git version directly with Cargo.
-
-```sh
-cargo install --locked --git https://github.com/naviapps/cargo-license-notices.git
-```
-
-For a fixed Git version, use the install command in the corresponding
-[GitHub release](https://github.com/naviapps/cargo-license-notices/releases).
-From a local checkout, run `cargo install --locked --path .`.
+This requires Rust 1.98 or later on Linux, macOS or Windows. Git dependencies
+also require `git`.
 
 ## Quick start
 
-From your Cargo workspace, prepare the locked dependency cache and collect notices
-for an actual distribution build. If `Cargo.lock` is absent, run
-`cargo generate-lockfile` first. Lockfile versions 3 and 4 are supported.
-
-`collect` atomically creates a new directory and fails if it already exists.
+In your Cargo workspace, build what you distribute and collect its notices into a
+new directory:
 
 ```sh
 cargo fetch --locked
-cargo build --locked --offline --release --message-format=json > cargo-build.json
+cargo build --locked --offline --release --message-format=json-render-diagnostics > cargo-build.json
 cargo license-notices collect --build-messages cargo-build.json --output notices
-cargo license-notices check --build-messages cargo-build.json --output notices
 ```
 
-Pass the same feature flags to `build`, `collect` and `check` so Cargo metadata
-includes the optional dependencies you built. See [Match the build](#match-the-build).
+Windows PowerShell 5.1 writes UTF-16 with `>`, so use Command Prompt or
+PowerShell 7.4 or later.
 
-If you see `Missing original notices for …`, a package's `license` expression
-alone is insufficient. For registry packages, use [`--supplements`](#supplemental-registry-notices)
-to select a file or byte range in the archive or supply a reviewed upstream original.
+If packages are reported as missing original notices, use a
+[supplemental catalog](#supplemental-notices) for registry packages. For a Git
+dependency, add the notice upstream or use a fork through Cargo's `[patch]`.
 
-### CI checks
+Review the result, since files are found by name. Notices embedded in source
+files or stored under unusual names can still be missing.
 
-In CI, save `cargo-build.json` from the successful build that produced the
-binary you distribute. Messages from an earlier build can still match a saved
-snapshot even when the new binary uses different features.
+### Check in CI
 
-Both `collect` and `check` use locked, offline Cargo metadata. Repeat the same
-selection, Cargo configuration, supplement and runtime options used for collection.
+Keep the snapshot in your repository and compare it with each release build:
 
 ```sh
-cargo license-notices check --build-messages cargo-build.json
+cargo license-notices check --build-messages cargo-build.json --snapshot notices
 ```
 
-This verifies that the selected source notices can be collected. Add
-`--output notices` to also compare them against the saved snapshot.
+Use the messages of the build that produced the binary, and the same options as
+for `collect`. Packages differ by platform, so keep one snapshot for each target.
 
-### Review a snapshot update
+Digests cover exact bytes, so Git must not convert line endings. Add this to
+`.gitattributes`, including the directories for
+[supplements](#supplemental-notices) and the [Rust runtime](#rust-runtime):
 
-If `check --output` reports a difference, collect a fresh snapshot alongside
-`notices/` using the same build messages and options.
-
-```sh
-cargo license-notices collect --build-messages cargo-build.json --output notices-new
+```gitattributes
+Cargo.lock -text
+notices/** -text
+legal/** -text
 ```
 
-Compare `notices/` with `notices-new/` for missing, extra or changed files.
-If `manifest.json` differs, review the [manifest fields](#output) in order.
-
-### Build message format
-
-Supply complete UTF-8 JSON lines from successful builds (an initial BOM is
-accepted). On Windows, use PowerShell 7.4 or later or Command Prompt to redirect
-the build output. Windows PowerShell 5.1 writes UTF-16 with `>`.
-Repeat `--build-messages` for multiple builds from the same workspace, lockfile
-and cache, or use `--build-messages -` once for standard input. The artifact
-selection includes host-side build dependencies.
-
-## Select from Cargo metadata
-
-After preparing the dependency cache, you can also collect from Cargo metadata.
-
-```sh
-cargo license-notices collect --output metadata-notices
-cargo license-notices check --output metadata-notices
-```
-
-By default, this selects Cargo's default workspace members and follows their
-normal and build dependency edges. Use repeatable `-p NAME` (`--package NAME`)
-to select specific workspace members, or `--workspace` to select all members
-with repeatable `--exclude NAME` to omit members. These package-selection options
-cannot be combined with `--build-messages`.
-
-Cargo metadata can unify features across workspace members, development
-dependencies and platforms, so this mode may include dependencies that were
-never built. Prefer actual build messages for distribution.
+Without `--snapshot`, `check` only verifies that all notices can be
+collected. To update a snapshot, collect into another directory and compare the
+two before replacing it.
 
 ## Match the build
 
-These options apply to both `collect` and `check`.
+Both commands run `cargo metadata --locked --offline`, so they need a filled
+dependency cache and `Cargo.lock` (version 3 or 4) in the workspace root. Cargo's
+`resolver.lockfile-path` setting is not supported. Repeat the options of the build:
 
-- `--manifest-path PATH` selects a manifest. Use the working directory and path
-  spelling, including symlink aliases, of the build so Cargo package IDs match.
-- `--target TRIPLE` filters metadata to the target and Cargo host. Repeat for
-  multiple targets or omit for all platforms. Match targets used by
-  `cargo fetch --locked --target TRIPLE`. Whole-workspace metadata may still
-  require a full `cargo fetch --locked`. All supplied artifacts must match the
-  resulting metadata.
-- Match build features with repeatable `-F FEATURES` (`--features FEATURES`),
-  `--all-features` and `--no-default-features`. For multiple builds, include the
-  union of their features, retaining default features if any build used them.
-  Use Cargo's `member/feature` syntax to specify workspace member features.
-- `--rustc PATH` selects the compiler for metadata and runtime verification.
+- `--manifest-path PATH` selects the Cargo manifest. Use the working directory and
+  path spelling of the build, including symlinks, so that package IDs match.
+- `-F FEATURES`, `--all-features` and `--no-default-features` select features. For
+  several builds, enable every feature that any of them used.
+- `--target TUPLE` limits metadata to a target and the host. Repeat it for each
+  target, or omit it for all platforms. It needs Cargo 1.91 or later in the
+  inspected workspace.
+- `--config KEY=VALUE` or `--config PATH` overrides Cargo configuration. Cargo does
+  not pass its own `--config` options to subcommands.
+- `--rustc PATH` selects the compiler.
 
-Cargo configuration files are read as usual. Cargo does not forward global
-`--config` options to external subcommands. Pass repeatable `--config KEY=VALUE`
-or `--config PATH` to `collect` and `check`, matching the overrides used to
-generate the lockfile, fetch dependencies and build.
-For example, with `release.toml`, run `cargo --config release.toml generate-lockfile`
-first if the lockfile is absent. This example also enables the project's
-`sqlite` feature for the build and both notice commands.
+`--build-messages` accepts `-` for standard input and can be repeated for builds
+of the same workspace, lockfile and cache. Messages must be the complete UTF-8
+output of successful builds.
 
-```sh
-cargo --config release.toml fetch --locked
-cargo --config release.toml build --locked --offline --release -F sqlite --message-format=json > configured-build.json
-cargo license-notices collect --config release.toml -F sqlite --build-messages configured-build.json --output configured-notices
-cargo license-notices check --config release.toml -F sqlite --build-messages configured-build.json --output configured-notices
-```
+### Without build messages
 
-Run `cargo license-notices collect --help` or `cargo license-notices check --help`
-for the complete options.
+Without `--build-messages`, the normal and build dependencies of the default
+workspace members are selected. Choose members with `-p NAME`, or with
+`--workspace` and `--exclude NAME`. This can include packages that were never
+built, because Cargo metadata unifies features and platforms.
 
-## Output
-
-A snapshot may contain the following files, depending on the selected packages
-and options.
+## Snapshot
 
 ```text
 notices/
   manifest.json
   registry/example-1.2.3-<identity-sha256>/LICENSE
   git/<commit>/LICENSE
-  supplements/example/LICENSE
+  upstream/example/LICENSE
   runtime/COPYRIGHT
-  runtime/LICENSE-APACHE
-  runtime/LICENSE-MIT
-  runtime/COPYRIGHT-library.html
-  runtime/provenance.json
 ```
 
-`manifest.json` sets `schema_version` to `1`. When reviewing a snapshot update,
-compare these fields in order.
+`collect` creates the directory atomically and never replaces an existing one.
+`check --snapshot` allows no other files, directories, symbolic links or Windows
+reparse points in it, so keep your own notices elsewhere.
 
-- `lock_sha256` is the SHA-256 of `Cargo.lock`. Even a whitespace change alters it.
-- `packages` contains selected remote packages, with their exact locked `identity`
-  (`name`, `version` and `source`), archive `checksum` where applicable, and
-  `notices` entries with `path` and `origin`.
-- `files` maps relative output paths to `bytes` and `sha256` for every
-  snapshot file except the manifest itself, including retained provenance.
-- `runtime` records the compiler's `version` and `revision`, present when runtime
-  notices are included.
+`manifest.json` contains:
 
-Each notice has an `origin` with a `kind` and its associated source fields.
+- `schema_version`, currently `2`.
+- `lock_sha256`, the SHA-256 of `Cargo.lock`. Any change to that file requires a
+  new snapshot.
+- `packages`, the selected remote packages. Each has its locked `name`,
+  `version` and `source`, its archive `checksum` if it comes from a registry, and
+  `notices` with a `path` and an `origin`.
+- `runtime`, the `version` and `revision` of Rust if its notices are included.
+- `files`, the `bytes` and `sha256` of every other file by path.
 
-| Kind            | Source fields                                 |
+| Origin `kind`   | Fields                                        |
 | --------------- | --------------------------------------------- |
-| `registry-file` | `archive_path`                                |
+| `registry-file` | `archive_path` as spelled in the archive      |
 | `registry-span` | `archive_path`, `offset`, `length`            |
 | `git-file`      | `path` resolved within the pinned source tree |
-| `upstream-git`  | `repository`, `revision`, `path`              |
+| `upstream-file` | `repository`, `revision`, `path`              |
 
-Registry paths use exact package identities, Git paths use pinned commits, and
-retained originals use supplemental catalog keys. Registry origins preserve the
-raw package-relative path inside the archive.
+Output paths are portable. Collection fails if one is unsafe on Windows, has a
+component longer than 255 bytes, or differs from another only by case or Unicode
+normalization.
 
-`check --output` verifies the exact bytes and directory structure, including
-`manifest.json`. Missing, extra or changed entries fail verification, as do
-symbolic links and Windows reparse points.
-Keep workspace-owned notices and other packaging files outside the snapshot
-when using this check.
+## Which files are collected
 
-## Supported sources and notice discovery
+Names are compared without case or version suffixes, such as `v3` in `COPYINGv3`.
+A file is a notice if it is not hidden, has no code or data extension and meets
+one of these conditions:
 
-Registry collection uses Cargo's standard `registry/src` and `registry/cache`
-layout, including alternate registries. Archives must match the locked
-checksum and are limited to 1 GiB compressed and 128 MiB per selected entry.
-Vendored directory sources and `local-registry` replacements are unsupported.
-Git collection reads pinned commits, following the commits recorded by the
-superproject for selected packages or referenced notices in submodules.
+- Its name starts or ends with a word such as license, copying, copyright, notice,
+  patents, legal, authors, credits, attribution or acknowledgments, or starts with
+  third-party. An extension counts as such an ending, as in `font.LICENSE`.
+- It is a text named after a license, such as `OFL.txt` or `GPL-2.0`.
+- It is directly under a directory such as `LICENSES` or `LICENSE-THIRD-PARTY`.
 
-Git and Git-index registry URLs use Cargo's URL identity rules, supporting HTTP,
-HTTPS, SSH (including `git+ssh` and `ssh+git`), `git://` and `file://` URLs.
-Sparse registries use HTTP or HTTPS. Source URLs must be credential-free, with
-SSH usernames allowed. The manifest and catalog retain the exact locked source.
+The file that `license-file` declares is always included and must exist and not be
+empty. Other empty files are skipped.
 
-Filename-based discovery includes conventional license files (including vendor
-names such as `LICENSE.leveldb`), copyright, COPYING, NOTICE, AUTHORS, attribution
-and similar documents in package directories and their subdirectories, plus
-documents directly under `LICENSES`. Git collection also includes direct notices
-in applicable ancestor and workspace directories. It conservatively includes direct
-notices from pinned workspace candidates when inherited version, edition and
-license-file fields cannot identify a unique root.
+This covers the package directory and everything below it, including checked-out
+Git submodules. For Git dependencies it also covers notices directly in parent
+directories and the dependency's workspace root, or in every candidate if the root
+is ambiguous.
 
-Explicitly declared `license-file` paths must resolve to nonempty regular files.
-Inherited Git `version`, `edition` and `license-file` declarations must agree with
-Cargo metadata. Registry inheritance is resolved from the archived root manifest.
-Git notice links resolve within pinned source trees. During filename-based discovery,
-`LICENSES` directories reached through symlinks or pinned submodules include direct
-license documents. Other directory symlinks and unrelated submodules are skipped.
-Broken or cyclic notice links fail collection.
+Notices in Git can be links to files or license directories in the pinned tree. A
+broken link fails the run. Links to other directories are not followed.
 
-Manifest path references accept backslash separators on Windows. Archive entry
-paths and logical Git tree paths use `/`. Registry selection normalizes redundant
-separators and `.` components. References use exact filename case. Incidental
-empty files and non-UTF-8 paths are skipped during discovery. Each selected remote
-package requires a nonempty original notice, even if its manifest declares a
-license expression.
+Each package needs a notice of its own, not necessarily a license text. A notice for
+bundled code in a subdirectory does not count.
 
-Output requires portable relative paths with at most 255 UTF-8 bytes per
-component, without Windows-reserved names or characters, case or
-Unicode-normalization collisions, or file and directory conflicts.
+### Supported sources
 
-External path dependencies are rejected. The distributor supplies workspace and
-non-Cargo notices, establishes trust in the lockfile, cache, checkout and compiler,
-and reviews the output for missing originals, including those embedded in source files.
+- Registries, including alternate and sparse ones, in Cargo's standard cache.
+  Archives are limited to 1 GiB and selected files to 128 MiB.
+- Git repositories over HTTP, HTTPS, SSH, `git://` and `file://`.
+- Workspace members, whose notices you supply yourself.
 
-## Supplemental registry notices
+Path dependencies outside the workspace, vendored directories and `local-registry`
+replacements are rejected. So are source URLs with credentials, other than an SSH
+user name.
 
-Use `--supplements legal` to include reviewed upstream originals missing from
-registry archives, or select additional archive files and byte ranges. Put a
-catalog such as the following at `legal/catalog.json`.
+You establish trust in the lockfile, cache, checkouts and compiler.
+
+## Supplemental notices
+
+Pass `--supplements legal` to both commands to add notices that discovery cannot
+find in registry packages. Describe them in `legal/catalog.json`:
 
 ```json
 {
-  "schema_version": 1,
+  "schema_version": 2,
   "packages": [
     {
       "name": "example",
       "version": "1.2.3",
       "source": "registry+https://github.com/rust-lang/crates.io-index",
-      "checksum": "<locked archive SHA-256>",
-      "files": ["example/LICENSE"],
+      "checksum": "<archive SHA-256 from Cargo.lock>",
+      "upstream_notices": ["example/LICENSE"],
       "archive_notices": [
         { "kind": "file", "path": "vendor/README.md" },
         {
@@ -264,7 +201,7 @@ catalog such as the following at `legal/catalog.json`.
       ]
     }
   ],
-  "files": {
+  "upstream_files": {
     "example/LICENSE": {
       "repository": "https://github.com/example/example",
       "revision": "<full upstream commit>",
@@ -275,64 +212,34 @@ catalog such as the following at `legal/catalog.json`.
 }
 ```
 
-Every catalog package must match its exact identity and archive checksum in the
-complete Cargo.lock, including packages unused in the current build. Package
-`files` and `archive_notices` are independently optional, with at least one
-nonempty. Keep package identities unique and avoid duplicate file references
-within a package. Each top-level file must be referenced. Multiple packages can
-share a retained original. Omit the top-level `files` map if retaining none.
+- `archive_notices` selects files, or byte ranges of files, in the package's own
+  archive. `output` is relative to the package's directory in the snapshot.
+- `upstream_notices` adds files that the archive lacks, described in
+  `upstream_files`. Store each one under `legal/upstream/`, here
+  `legal/upstream/example/LICENSE`. Packages can share a file. The archive's
+  `.cargo_vcs_info.json` usually names the commit.
 
-Store the retained original at `legal/originals/example/LICENSE`, using the key
-in the top-level `files` map. Record its credential-free repository URL without
-query or fragment, full Git revision (40 or 64 lowercase hexadecimal
-characters), repository-relative path and SHA-256 (64 lowercase hexadecimal
-characters). The collector checks all retained hashes, including those for
-unused catalog packages. The distributor authenticates upstream provenance.
+Each package needs at least one of the two and must match `Cargo.lock`, even if
+the build does not use it. Every upstream file must be used and match its digest.
+Revisions and digests are lowercase and complete. The catalog is limited to
+16 MiB and each upstream file to 64 MiB. You vouch for the recorded origins.
 
-Archive selections use normalized package-relative paths. A `file` copies a
-nonempty regular archive entry. A `span` copies `length` bytes from the zero-based
-`offset` to a package-relative `output` path. The span must be nonempty and fit
-within the file. Selection outputs must be distinct, and spans cannot collide with
-other notices. Required `license-file` and explicit archive selections must
-exist and be nonempty even with supplements. The catalog is limited to 16 MiB
-and each retained original to 64 MiB.
-
-```sh
-cargo license-notices collect --build-messages cargo-build.json --supplements legal --output notices-supplemented
-cargo license-notices check --build-messages cargo-build.json --supplements legal --output notices-supplemented
-```
-
-Review and update the catalog and retained originals when dependencies change.
+Review the catalog whenever dependencies change.
 
 ## Rust runtime
 
-Include Rust's source release originals and the selected compiler's
-standard-library notice with `--runtime`. Retain the original
-`COPYRIGHT`, `LICENSE-APACHE` and `LICENSE-MIT` from the authenticated Rust
-source release, together with `provenance.json`, in a directory such as
-`legal/rust`.
+Binaries also contain Rust's standard library. Pass `--runtime legal/rust` to both
+commands to include its notices, with the build's compiler in `--rustc`, `RUSTC` or
+`CARGO_BUILD_RUSTC`. Collect separately for builds with different compilers.
 
-Runtime verification requires the build compiler via `--rustc`, `RUSTC` or
-`CARGO_BUILD_RUSTC`. Use that compiler for every step and collect runtime notices
-separately for builds that use different compilers. This example uses the current
-rustup toolchain.
+For each Rust release, prepare `legal/rust` with:
 
-```sh
-compiler="$(rustup which rustc)"
-"$compiler" -vV
-sysroot="$("$compiler" --print sysroot)"
-```
-
-In PowerShell, use `$compiler = rustup which rustc`,
-`& $compiler -vV` and `$sysroot = & $compiler --print sysroot`.
-
-Record the `release` and `commit-hash` from the report and byte counts and SHA-256
-digests of the three retained originals and `$sysroot/share/doc/rust/COPYRIGHT-library.html`.
-Use `wc -c` and `sha256sum` or `shasum -a 256`. In PowerShell, use
-`(Get-Item PATH).Length` and `(Get-FileHash -Algorithm SHA256 PATH).Hash.ToLowerInvariant()`.
-
-The following example of `legal/rust/provenance.json` uses the release, commit,
-byte counts and digests as placeholders for those from your build.
+1. `COPYRIGHT`, `LICENSE-APACHE` and `LICENSE-MIT` from the source archive
+   `https://static.rust-lang.org/dist/rustc-<version>-src.tar.xz`. Authenticate it
+   with the `.asc` signature beside it and the
+   [Rust signing key](https://static.rust-lang.org/rust-key.gpg.ascii).
+2. `provenance.json`, with the digests of those files and of
+   `share/doc/rust/COPYRIGHT-library.html` in the compiler's sysroot:
 
 ```json
 {
@@ -348,39 +255,33 @@ byte counts and digests as placeholders for those from your build.
 }
 ```
 
-Use a 40-character lowercase hexadecimal Git commit and 64-character lowercase
-hexadecimal SHA-256 digests. The `source.repository` URL may identify a mirror
-or fork. Optionally include both `archive_url` (HTTPS) and `archive_sha256` in
-`source`. Both URLs must be credential-free without query or fragment. The
-distributor authenticates the source and archive. The collector verifies
-retained bytes and the compiler's release, commit and installed HTML.
+With rustup, these commands print the current toolchain's values. The version and
+revision are `release` and `commit-hash`.
 
 ```sh
-cargo license-notices collect --build-messages cargo-build.json --runtime legal/rust --rustc "$compiler" --output notices-with-runtime
-cargo license-notices check --build-messages cargo-build.json --runtime legal/rust --rustc "$compiler" --output notices-with-runtime
+compiler="$(rustup which rustc)"
+"$compiler" -vV
+wc -c "$("$compiler" --print sysroot)/share/doc/rust/COPYRIGHT-library.html"
+shasum -a 256 "$("$compiler" --print sysroot)/share/doc/rust/COPYRIGHT-library.html"
 ```
 
-The provenance file is limited to 1 MiB. Other files in the retained directory
-are ignored. `--runtime` and `--supplements` can be combined.
+`source` can also record the archive with both `archive_url` (HTTPS) and
+`archive_sha256`. The compiler's release, commit and installed notice must match
+the provenance.
 
 ## Rust library
 
-Disable default features in your dependency declaration to omit the CLI.
+Omit the command-line interface by disabling default features:
 
 ```toml
 [dependencies]
-cargo-license-notices = { version = "0.1", default-features = false }
-cargo_metadata = "0.23"
+cargo-license-notices = { version = "0.1.1", default-features = false }
 ```
 
-Obtain full metadata with the same manifest, features and Cargo configuration as
-the build. Unfiltered metadata is valid. When filtering, include every build
-target and the Cargo host. Supply the selected packages with the exact lockfile
-and workspace member IDs from the build.
-
 ```rust
-use cargo_license_notices::{artifact_packages, collect, read_build_artifacts, Result};
-use cargo_metadata::MetadataCommand;
+use cargo_license_notices::{
+    Result, artifact_packages, cargo_metadata::MetadataCommand, collect, read_build_artifacts,
+};
 use std::{fs, io::BufReader, path::Path};
 
 fn notices(build: &Path, output: &Path) -> Result<()> {
@@ -392,60 +293,35 @@ fn notices(build: &Path, output: &Path) -> Result<()> {
     let artifacts = read_build_artifacts(BufReader::new(fs::File::open(build)?))?;
     let packages = artifact_packages(&metadata, &artifacts)?;
     let snapshot = collect(&lock, packages, &metadata.workspace_members, None)?;
-    snapshot.write_to(output)?;
-    snapshot.verify_directory(output)
+    snapshot.write_to(output)
 }
 ```
 
-`collect` accepts caller-selected package metadata and an optional supplemental
-catalog directory (for example, `Some(Path::new("legal"))`). Add runtime notices
-to the snapshot before writing it to disk.
+Use the manifest, features and configuration of the build for the metadata. If you
+filter it by platform, include the host. Cargo's own errors can contain
+credentials from dependency URLs, so the example does not pass them on.
 
-```rust
-use cargo_license_notices::{runtime, NoticeSnapshot, Result};
-use std::{ffi::OsStr, path::Path};
+See the [API documentation](https://docs.rs/cargo-license-notices) for runtime
+notices and for access to the files without writing them.
 
-fn add_runtime(
-    snapshot: NoticeSnapshot,
-    root: &Path,
-    compiler: &OsStr,
-    retained_directory: &Path,
-) -> Result<NoticeSnapshot> {
-    let retained = runtime::read_retained(retained_directory)?;
-    let runtime = runtime::capture_runtime(root, compiler, retained, None)?;
-    snapshot.with_runtime(runtime)
-}
-```
+## Other needs
 
-Pass the build working directory and compiler. An explicit compiler path such
-as `./bin/rustc` is joined to that directory before launch. Bare compiler
-names use the platform's executable search rules. The final argument to
-`capture_runtime` optionally supplies the build process environment. `None`
-inherits the current environment. Prefer an absolute compiler path when
-supplying an environment for a separate build directory, especially on Windows,
-where relative `PATH` entries and fallback searches can use the calling process's
-working directory and `PATH`.
-
-Read the typed inventory with `snapshot.manifest()`. `snapshot.files()` and
-`snapshot.into_files()` expose all snapshot bytes, including `manifest.json`,
-for integration into another packaging format. `validate_output_paths` and
-`write_files` support custom file collections.
-
-See the [Rust API documentation](https://docs.rs/cargo-license-notices) for the
-complete public interface.
+This tool does not judge licenses or render a single document. See
+[cargo-about](https://crates.io/crates/cargo-about) for a generated license
+listing, [cargo-deny](https://crates.io/crates/cargo-deny) for license policies and
+[cargo-license](https://crates.io/crates/cargo-license) for an overview of license
+expressions.
 
 ## Development
 
-Run the development checks from the checkout with [mise](https://mise.jdx.dev/).
+Before opening a pull request, run `mise run check` with
+[mise](https://mise.jdx.dev/).
 
-```sh
-mise run check
-cargo package --locked
-```
+For a release, update the version in `Cargo.toml`, `Cargo.lock` and the library
+example above. Commit to `main` and push a matching tag such as `v0.1.1`. The
+Release workflow runs the checks, publishes to crates.io with Trusted Publishing
+and creates the GitHub release. Run it manually to check authentication only.
 
-For a release, update the package version and lockfile, commit the changes,
-and push a tag prefixed with `v` that matches the package version. The Release
-workflow runs the checks, publishes to crates.io using Trusted Publishing, and
-creates the GitHub release. Run the workflow manually to verify authentication.
+## License
 
-Licensed under MIT. See `LICENSE`.
+[MIT](https://github.com/naviapps/cargo-license-notices/blob/main/LICENSE)

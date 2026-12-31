@@ -10,152 +10,130 @@ pub(crate) fn manifest_reference(path: &str) -> Cow<'_, str> {
     Cow::Borrowed(path)
 }
 
+/// Words that mark a notice at the start or end of a file name.
+const NOTICE_WORDS: &[&str] = &[
+    "license",
+    "licenses",
+    "licence",
+    "licences",
+    "unlicense",
+    "copying",
+    "copyright",
+    "copyrights",
+    "notice",
+    "notices",
+    "patent",
+    "patents",
+    "legal",
+    "author",
+    "authors",
+    "credits",
+    "attribution",
+    "attributions",
+    "acknowledgment",
+    "acknowledgments",
+    "acknowledgement",
+    "acknowledgements",
+    "thirdparty",
+    "thirdpartynotice",
+    "thirdpartynotices",
+    "thirdpartylicense",
+    "thirdpartylicenses",
+    "thirdpartylicence",
+    "thirdpartylicences",
+];
+
+/// Licenses whose texts are often named after them, such as `OFL.txt` or `GPLv2`.
+const LICENSE_NAMES: &[&str] = &[
+    "agpl", "apache", "bsd", "bsl", "cc0", "cddl", "edl", "epl", "ftl", "gpl", "isc", "lgpl",
+    "mit", "mpl", "ofl", "ufl", "zlib",
+];
+
+const TEXT_EXTENSIONS: &[&str] = &[
+    "", "adoc", "asciidoc", "htm", "html", "markdown", "md", "org", "pdf", "rst", "rtf", "text",
+    "txt",
+];
+
+/// Code, data and backups that can share a notice's name. Any other extension
+/// counts as a document, since missing a notice is worse than an extra file.
+const OTHER_EXTENSIONS: &[&str] = &[
+    "backup", "bak", "bash", "bat", "bin", "c", "cc", "cfg", "class", "cmake", "conf", "config",
+    "cpp", "cs", "css", "csv", "diff", "dll", "dylib", "fish", "go", "gradle", "h", "hpp", "ini",
+    "java", "jpeg", "jpg", "js", "json", "json5", "jsx", "kt", "lock", "lua", "m", "mjs", "orig",
+    "patch", "php", "pl", "plist", "pm", "png", "ps1", "py", "rb", "rs", "s", "scala", "sh", "so",
+    "sql", "svg", "swift", "t", "temp", "tmp", "toml", "ts", "tsx", "wasm", "webp", "xml", "yaml",
+    "yml", "zig",
+];
+
 pub(crate) fn is_notice_path(path: &str, include_nested: bool) -> bool {
     let (directory, name) = path.rsplit_once('/').unwrap_or(("", path));
-    if (directory.is_empty() || include_nested) && is_notice_basename(name) {
-        return true;
-    }
-    // REUSE keeps individual license texts under LICENSES/ by SPDX identifier.
-    is_licenses_directory(directory, include_nested) && is_document_name(&name.to_ascii_lowercase())
-}
-
-pub(crate) fn is_licenses_directory(path: &str, include_nested: bool) -> bool {
-    let name = if include_nested {
-        path.rsplit('/').next().unwrap_or_default()
-    } else {
-        path
-    };
-    name.eq_ignore_ascii_case("LICENSES")
-}
-
-fn is_notice_basename(name: &str) -> bool {
-    if is_vendor_license(name) {
-        return true;
-    }
     let name = name.to_ascii_lowercase();
-    let word = name.split(['-', '_', '.', ' ']).next().unwrap_or(&name);
-    let (stem, extension) = name.rsplit_once('.').unwrap_or((name.as_str(), ""));
-    let suffix = stem.rsplit(['-', '_', '.', ' ']).next().unwrap_or(stem);
-    let third_party = ["third-party", "third_party", "third party"]
-        .into_iter()
-        .any(|prefix| {
-            name.strip_prefix(prefix)
-                .is_some_and(|suffix| suffix.is_empty() || suffix.starts_with(['-', '_', '.', ' ']))
-        });
-    let legal_marker = |word| {
-        matches!(
-            word,
-            "license"
-                | "licenses"
-                | "licence"
-                | "licences"
-                | "unlicense"
-                | "copying"
-                | "copying2"
-                | "copying3"
-                | "notice"
-                | "notices"
-                | "copyright"
-                | "copyrights"
-                | "patent"
-                | "patents"
-        )
-    };
-    let dotted_marker = legal_marker(extension)
-        && !stem.is_empty()
-        && !stem.starts_with('.')
-        && !stem.ends_with(['.', ' ', '-', '_']);
-    dotted_marker
-        || (legal_marker(word)
-            || legal_marker(suffix)
-            || third_party
-            || matches!(
-                word,
-                "author"
-                    | "authors"
-                    | "attribution"
-                    | "attributions"
-                    | "thirdparty"
-                    | "thirdpartynotice"
-                    | "thirdpartynotices"
-                    | "thirdpartylicense"
-                    | "thirdpartylicenses"
-                    | "thirdpartylicence"
-                    | "thirdpartylicences"
-                    | "acknowledgment"
-                    | "acknowledgments"
-                    | "acknowledgement"
-                    | "acknowledgements"
-            ))
-            && is_document_name(&name)
+    ((directory.is_empty() || include_nested) && is_notice_name(&name))
+        || (is_licenses_directory(directory, include_nested) && document_extension(&name).is_some())
 }
 
-fn is_vendor_license(name: &str) -> bool {
-    let Some((marker, vendor)) = name.split_once('.') else {
-        return false;
-    };
-    // A single vendor identifier after an uppercase license marker can be a
-    // notice without a conventional document extension.
-    matches!(marker, "LICENSE" | "LICENCE")
-        && vendor.len() >= 4
-        && vendor.starts_with(|c: char| c.is_ascii_alphanumeric())
-        && vendor.ends_with(|c: char| c.is_ascii_alphanumeric())
-        && vendor
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
-        && ![
-            "backup", "bash", "binary", "cache", "class", "cmake", "conf", "config", "csproj",
-            "diff", "dylib", "fish", "gradle", "groovy", "java", "jpeg", "json", "json5", "kotlin",
-            "lock", "luau", "ninja", "orig", "patch", "perl", "plist", "psm1", "scala", "swift",
-            "temp", "tiff", "toml", "wasm", "webp", "yaml",
-        ]
-        .contains(&vendor.to_ascii_lowercase().as_str())
+/// Whether every document directly under a directory is a notice, as in `LICENSES`.
+pub(crate) fn is_licenses_directory(path: &str, include_nested: bool) -> bool {
+    let (parent, name) = path.rsplit_once('/').unwrap_or(("", path));
+    let name = name.to_ascii_lowercase();
+    let is_license = |word| matches!(word, "license" | "licenses" | "licence" | "licences");
+    (parent.is_empty() || include_nested)
+        && (name.split(is_separator).next().is_some_and(is_license)
+            || name.rsplit(is_separator).next().is_some_and(is_license))
 }
 
-fn is_document_name(name: &str) -> bool {
-    if name.is_empty() || name.starts_with('.') || name.ends_with(['.', ' ', '-', '_']) {
+/// Expects a lowercase name.
+fn is_notice_name(name: &str) -> bool {
+    let Some(extension) = document_extension(name) else {
         return false;
+    };
+    let stem = name
+        .strip_suffix(extension)
+        .and_then(|stem| stem.strip_suffix('.'))
+        .unwrap_or(name);
+    let words: Vec<_> = stem
+        .split(is_separator)
+        .map(without_version)
+        .filter(|word| !word.is_empty())
+        .collect();
+    let at_edge = |marks: &[&str]| {
+        [words.first(), words.last()]
+            .into_iter()
+            .flatten()
+            .any(|word| marks.contains(word))
+    };
+    at_edge(NOTICE_WORDS)
+        || extension
+            .rsplit(is_separator)
+            .next()
+            .is_some_and(|word| NOTICE_WORDS.contains(&without_version(word)))
+        || words.starts_with(&["third", "party"])
+        || (at_edge(LICENSE_NAMES)
+            && (TEXT_EXTENSIONS.contains(&extension)
+                || extension.starts_with(|character: char| character.is_ascii_digit())))
+}
+
+/// The extension of a visible document, which is empty for a name without one.
+fn document_extension(name: &str) -> Option<&str> {
+    if name.is_empty() || name.starts_with('.') || name.ends_with(is_separator) {
+        return None;
     }
-    name.rsplit_once('.').is_none_or(|(_, extension)| {
-        matches!(
-            extension,
-            "txt"
-                | "text"
-                | "md"
-                | "markdown"
-                | "rst"
-                | "adoc"
-                | "asciidoc"
-                | "html"
-                | "htm"
-                | "rtf"
-                | "pdf"
-                | "org"
-        ) || matches!(
-            extension.split(['-', '_']).next().unwrap_or(extension),
-            "mit"
-                | "apache"
-                | "bsd"
-                | "bsl"
-                | "gpl"
-                | "lgpl"
-                | "agpl"
-                | "mpl"
-                | "epl"
-                | "cddl"
-                | "ofl"
-                | "isc"
-                | "zlib"
-                | "unicode"
-                | "cc0"
-                | "lesser"
-                | "lib"
-                | "runtime"
-        ) || (extension.starts_with(|c: char| c.is_ascii_digit())
-            && extension
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_')))
-    })
+    let extension = name.rsplit_once('.').map_or("", |(_, extension)| extension);
+    (!OTHER_EXTENSIONS.contains(&extension)).then_some(extension)
+}
+
+fn is_separator(character: char) -> bool {
+    matches!(character, '-' | '_' | '.' | ' ')
+}
+
+/// Remove a version from names such as `copying3` and `gplv2`.
+fn without_version(word: &str) -> &str {
+    let name = word.trim_end_matches(|character: char| character.is_ascii_digit());
+    if name.len() < word.len() {
+        name.strip_suffix('v').unwrap_or(name)
+    } else {
+        word
+    }
 }
 
 /// Resolve a manifest path relative to a directory within a source tree.
@@ -248,6 +226,24 @@ mod tests {
             "LICENSES/MIT",
             "LICENSES/BSL-1.0",
             "LICENSES/GPL-2.0-or-later",
+            "COPYINGv3",
+            "Roboto-2.138-LICENSE",
+            "GPL-2.0-or-later",
+            "font-LICENSE.BSD-3-Clause",
+            "COPYING.GPLv2",
+            "COPYING.LESSERv3",
+            "license.leveldb",
+            "LEGAL.md",
+            "CREDITS",
+            "OFL.txt",
+            "RedHatMono-OFL.txt",
+            "GPLv2.TXT",
+            "MPL-2.0.txt",
+            "LGPL-3.0-or-later.txt",
+            "Apache-2.0",
+            "epl-v20",
+            "MIT",
+            "LICENSE-THIRD-PARTY/fast-hex",
         ] {
             assert!(is_notice_path(name, false), "{name}");
             assert!(is_notice_path(name, true), "{name}");
@@ -267,7 +263,6 @@ mod tests {
             "notices.py",
             "COPYRIGHT.c",
             "copyingtests",
-            "COPYING33.txt",
             "licensee.txt",
             "noticesomething.md",
             "THIRD_PARTY.rs",
@@ -296,10 +291,8 @@ mod tests {
             "LICENSE.tmp",
             "LICENSE.backup",
             "LICENSE.leveldb.swift",
-            "license.leveldb",
             "license.bsl.rs",
             "LICENSE.unicode.json",
-            "LICENSE._vendor",
             "LICENSE.vendor_",
             "LICENSE.EPL.rs",
             "LICENSE.CDDL.py",
@@ -312,7 +305,10 @@ mod tests {
             "licensee-guide.txt",
             "LICENSES/code.rs",
             "LICENSES/.DS_Store",
-            "LICENSES/nested/MIT.txt",
+            "LICENSES/nested/example.txt",
+            "src/mit.rs",
+            "mit.dat",
+            "bsd_socket.txt.c",
         ] {
             assert!(!is_notice_path(path, true), "{path}");
             assert!(!is_notice_path(path, false), "{path}");

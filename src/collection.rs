@@ -1,5 +1,7 @@
 use crate::{
-    NoticeFiles, NoticeSnapshot, PackageIdentity, PackageRecord, Result, git, registry,
+    NoticeFiles, NoticeRecord, NoticeSnapshot, PackageIdentity, PackageRecord, Result, git,
+    registry,
+    source::{check_locked_source_url, comparison_source},
     supplements::Supplements,
 };
 use cargo_metadata::{Artifact, BuildFinished, Metadata, Package, PackageId};
@@ -21,11 +23,19 @@ struct BuildMessageHeader {
 enum BuildMessageReason {
     CompilerArtifact,
     BuildFinished,
-    CompilerMessage,
-    BuildScriptExecuted,
+    /// Cargo adds reasons over time, such as `build-started`.
+    #[serde(other)]
+    Other,
 }
 
-/// Read actual compiler artifacts from the output of a successful Cargo build.
+/// Read the compiler artifacts from the JSON messages of one successful Cargo build.
+///
+/// Lines that do not start with `{` are skipped, as is an initial byte order mark.
+///
+/// # Errors
+///
+/// Returns an error if the messages are incomplete or malformed, contain no
+/// artifacts or belong to a failed build.
 pub fn read_build_artifacts(reader: impl BufRead) -> Result<Vec<Artifact>> {
     let mut artifacts = Vec::new();
     let mut finished = false;
@@ -64,7 +74,7 @@ pub fn read_build_artifacts(reader: impl BufRead) -> Result<Vec<Artifact>> {
             BuildMessageReason::CompilerArtifact | BuildMessageReason::BuildFinished => {
                 return Err(unexpected().into());
             }
-            BuildMessageReason::CompilerMessage | BuildMessageReason::BuildScriptExecuted => {}
+            BuildMessageReason::Other => {}
         }
     }
     if !finished || artifacts.is_empty() {
@@ -73,8 +83,11 @@ pub fn read_build_artifacts(reader: impl BufRead) -> Result<Vec<Artifact>> {
     Ok(artifacts)
 }
 
-/// Match complete build artifacts to Cargo metadata by the opaque package ID.
-/// A local artifact must belong to the reported workspace.
+/// Select the packages in Cargo metadata that produced the build artifacts.
+///
+/// # Errors
+///
+/// Returns an error if `artifacts` is empty or a package is absent from `metadata`.
 pub fn artifact_packages<'a>(
     metadata: &'a Metadata,
     artifacts: &[Artifact],
@@ -84,18 +97,15 @@ pub fn artifact_packages<'a>(
         .iter()
         .map(|package| (&package.id, package))
         .collect();
-    if packages.len() != metadata.packages.len() {
-        return Err("Duplicate Cargo metadata package ID".into());
-    }
     let mut selected = BTreeSet::new();
     for artifact in artifacts {
         let package = packages.get(&artifact.package_id).ok_or_else(|| {
             format!(
-                "Build artifact package is absent from Cargo metadata (target {:?}). \
+                "Build artifact package is absent from Cargo metadata: {} (target {:?}). \
                      Use the same workspace path spelling (--manifest-path) and include the \
                      features used by every build (--features or --all-features). \
                      Include every build platform when filtering metadata (--target).",
-                artifact.target.name
+                artifact.manifest_path, artifact.target.name
             )
         })?;
         if !same_manifest(
@@ -104,7 +114,6 @@ pub fn artifact_packages<'a>(
         ) {
             return Err(format!("Build artifact manifest differs for {}", package.name).into());
         }
-        check_local_package(&metadata.workspace_members, package)?;
         selected.insert(&package.id);
     }
     if selected.is_empty() {
@@ -120,17 +129,6 @@ fn same_manifest(left: &Path, right: &Path) -> bool {
             .is_ok_and(|left| right.canonicalize().is_ok_and(|right| left == right))
 }
 
-fn check_local_package(workspace_members: &[PackageId], package: &Package) -> Result<()> {
-    if package.source.is_none() && !workspace_members.contains(&package.id) {
-        return Err(format!(
-            "External path dependency requires separate notices: {}",
-            package.name
-        )
-        .into());
-    }
-    Ok(())
-}
-
 /// Collect original notices for packages already selected by Cargo.
 ///
 /// Supply the exact lockfile, selected package metadata (including effective
@@ -139,6 +137,11 @@ fn check_local_package(workspace_members: &[PackageId], package: &Package) -> Re
 /// must supply their own workspace notices.
 /// A supplemental catalog must match the full lockfile, even for packages not
 /// selected by the build.
+///
+/// # Errors
+///
+/// Returns an error that names every package without original notices, or an
+/// error if an input is invalid, unsupported or differs from `lock`.
 pub fn collect<'a>(
     lock: &[u8],
     packages: impl IntoIterator<Item = &'a Package>,
@@ -169,7 +172,7 @@ pub fn collect<'a>(
         .transpose()?;
     let mut by_source = BTreeMap::new();
     for identity in locked.keys() {
-        let source = crate::source::comparison_source(&identity.source, lock_version)?;
+        let source = comparison_source(&identity.source, lock_version)?;
         let key = (identity.name.as_str(), identity.version.as_str(), source);
         if by_source.insert(key, identity).is_some() {
             return Err("Ambiguous locked package source in Cargo metadata".into());
@@ -177,16 +180,22 @@ pub fn collect<'a>(
     }
     let mut selected = BTreeMap::new();
     for package in packages {
-        check_local_package(workspace_members, package)?;
         let Some(source) = package.source.as_ref() else {
+            if !workspace_members.contains(&package.id) {
+                return Err(format!(
+                    "External path dependency requires separate notices: {}",
+                    package.name
+                )
+                .into());
+            }
             continue;
         };
-        crate::source::check_locked_source_url(&source.repr, 3)?;
         let version = package.version.to_string();
         let key = (
             package.name.as_str(),
             version.as_str(),
-            crate::source::comparison_source(&source.repr, 3)?,
+            // Cargo metadata spells references literally, as lockfile version 3 does.
+            comparison_source(&source.repr, 3)?,
         );
         let identity = *by_source.get(&key).ok_or_else(|| {
             format!(
@@ -194,37 +203,23 @@ pub fn collect<'a>(
                 package.name, package.version
             )
         })?;
-        crate::source::check_locked_source_url(&identity.source, lock_version)?;
-        if let Some(previous) = selected.insert(identity, package)
-            && !same_manifest(
-                previous.manifest_path.as_std_path(),
-                package.manifest_path.as_std_path(),
-            )
-        {
-            return Err("Conflicting manifest paths for selected Cargo package".into());
-        }
+        selected.insert(identity, package);
     }
     let mut files = NoticeFiles::new();
     let mut records = Vec::new();
     for (identity, package) in selected {
         let checksum = &locked[identity];
-        let notices =
-            if identity.source.starts_with("registry+") || identity.source.starts_with("sparse+") {
-                let checksum = checksum
-                    .as_deref()
-                    .ok_or("Registry package requires a locked archive checksum")?;
-                registry::collect(
+        let notices = check_locked_source_url(&identity.source, lock_version)
+            .and_then(|()| {
+                collect_package(
                     package,
                     identity,
-                    checksum,
+                    checksum.as_deref(),
                     supplements.as_ref(),
                     &mut files,
-                )?
-            } else if identity.source.starts_with("git+") {
-                git::collect(package, identity, &mut files)?
-            } else {
-                return Err(format!("Unsupported Cargo source for {}", identity.name).into());
-            };
+                )
+            })
+            .map_err(|error| format!("{} {}: {error}", identity.name, identity.version))?;
         records.push(PackageRecord {
             identity: identity.clone(),
             checksum: checksum.clone(),
@@ -232,6 +227,24 @@ pub fn collect<'a>(
         });
     }
     NoticeSnapshot::new(lock, records, files)
+}
+
+/// Collect the notices of a remote package, or none if it lacks its own.
+fn collect_package(
+    package: &Package,
+    identity: &PackageIdentity,
+    checksum: Option<&str>,
+    supplements: Option<&Supplements>,
+    files: &mut NoticeFiles,
+) -> Result<Vec<NoticeRecord>> {
+    if identity.source.starts_with("git+") {
+        git::collect(package, identity, files)
+    } else if identity.source.starts_with("registry+") || identity.source.starts_with("sparse+") {
+        let checksum = checksum.ok_or("Registry package requires a locked archive checksum")?;
+        registry::collect(package, identity, checksum, supplements, files)
+    } else {
+        Err("Unsupported Cargo source".into())
+    }
 }
 
 #[cfg(test)]

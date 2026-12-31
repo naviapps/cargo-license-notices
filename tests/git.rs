@@ -98,7 +98,7 @@ fn collects_locked_submodule_and_symlink_notices() {
 
     let vendor = root.join("vendor");
     write_fixture(vendor.join("terms"), b"Vendor terms\r\n");
-    write_fixture(vendor.join("LICENSE"), "Unselected vendor notice");
+    write_fixture(vendor.join("LICENSE"), "Vendor notice");
     git(&vendor, &["init", "-q", "--template="]);
     git(&vendor, &["add", "."]);
     git(&vendor, &["commit", "-qm", "vendor"]);
@@ -107,7 +107,7 @@ fn collects_locked_submodule_and_symlink_notices() {
     write_fixture(documents.join("MIT.txt"), b"MIT terms\r\n");
     write_fixture(documents.join("Apache-2.0.txt"), b"Apache terms\r\n");
     write_fixture(documents.join("example.rs"), "");
-    write_fixture(documents.join("nested/LICENSE"), "Unselected nested notice");
+    write_fixture(documents.join("nested/LICENSE"), "Nested notice");
     git(&documents, &["init", "-q", "--template="]);
     git(&documents, &["add", "."]);
     git(&documents, &["commit", "-qm", "license documents"]);
@@ -184,13 +184,6 @@ fn collects_locked_submodule_and_symlink_notices() {
     assert_eq!(snapshot.files()[&child_notice], b"Child terms\r\n");
     assert_eq!(snapshot.files()[&vendor_notice], b"Vendor terms\r\n");
     assert_eq!(snapshot.files()[&vendor_link], b"Vendor terms\r\n");
-    for path in ["vendor", "linked"] {
-        assert!(
-            !snapshot
-                .files()
-                .contains_key(&format!("git/{revision}/{path}/LICENSE"))
-        );
-    }
     let parent_record = snapshot
         .manifest()
         .packages
@@ -262,13 +255,23 @@ fn collects_locked_submodule_and_symlink_notices() {
                 directory == "LICENSES"
             );
         }
-        for path in ["example.rs", "nested/LICENSE"] {
-            assert!(
-                !snapshot
-                    .files()
-                    .contains_key(&format!("git/{revision}/{directory}/{path}"))
-            );
-        }
+        assert!(
+            !snapshot
+                .files()
+                .contains_key(&format!("git/{revision}/{directory}/example.rs"))
+        );
+    }
+
+    // Submodules below a package belong to it, but not to packages beside them.
+    for path in [
+        "vendor/LICENSE",
+        "linked/LICENSE",
+        "LICENSES/nested/LICENSE",
+        "docs/LICENSES/nested/LICENSE",
+    ] {
+        let output = format!("git/{revision}/{path}");
+        assert!(snapshot.files().contains_key(&output), "{path}");
+        assert!(!child.notices.iter().any(|notice| notice.path == output));
     }
 
     link(&parent, "alias", "a");
@@ -933,10 +936,7 @@ fn collects_notices_from_symlinked_checkout_ending_in_carriage_return() {
 #[test]
 fn collects_notices_from_linked_git_package() {
     let vendor = tempfile::tempdir().unwrap();
-    write_fixture(
-        vendor.path().join("LICENSE"),
-        b"Unrelated vendor license\r\n",
-    );
+    write_fixture(vendor.path().join("LICENSE"), b"Vendor license\r\n");
     git(vendor.path(), &["init", "-q", "--template="]);
     git(vendor.path(), &["add", "."]);
     git(vendor.path(), &["commit", "-qm", "vendor"]);
@@ -1009,7 +1009,6 @@ fn collects_notices_from_linked_git_package() {
                 ".actual/child/vendor",
             ],
         );
-        // Traversing the gitlink and back out must not select its notices.
         link(&source, "outer/alias", "../.actual/child/vendor/..");
         git(&source, &["commit", "-qm", "linked package"]);
         let revision = git(&source, &["rev-parse", "HEAD"]);
@@ -1056,20 +1055,16 @@ fn collects_notices_from_linked_git_package() {
                 b"Physical ancestor license\r\n".as_slice(),
             ),
             (".actual/child/NOTICE", b"Child notice\r\n".as_slice()),
+            (".actual/child/vendor/LICENSE", b"Vendor license\r\n"),
         ] {
             let output = format!("git/{revision}/{path}");
             assert_eq!(snapshot.files()[&output], bytes);
             assert!(child.notices.iter().any(|notice| notice.path == output
                 && notice.origin == NoticeOrigin::GitFile { path: path.into() }));
         }
-        for path in [
-            ".actual/terms",
-            "outer/terms",
-            "outer/unrelated/LICENSE",
-            ".actual/child/vendor/LICENSE",
-        ]
-        .into_iter()
-        .filter(|path| *path != license_path)
+        for path in [".actual/terms", "outer/terms", "outer/unrelated/LICENSE"]
+            .into_iter()
+            .filter(|path| *path != license_path)
         {
             let output = format!("git/{revision}/{path}");
             assert!(!child.notices.iter().any(|notice| notice.path == output));
@@ -1249,4 +1244,93 @@ fn excludes_nested_license_directories_from_ancestor_notices() {
             }
         }
     }
+}
+
+#[test]
+fn reads_pinned_commits_despite_foreign_git_state() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let dependency = root.join("dependency");
+    repository(
+        &dependency,
+        "[package]\nname='dependency'\nversion='1.0.0'\nedition='2024'\nlicense-file='terms'",
+        b"Original terms",
+    );
+    git(&dependency, &["commit", "-qm", "dependency"]);
+    create_app(root, "dependency", &dependency);
+    cargo(root, &["generate-lockfile"]);
+    let metadata = fixture_metadata(root);
+    let package = metadata
+        .packages
+        .iter()
+        .find(|package| package.name.as_str() == "dependency")
+        .unwrap();
+    let expected = collect_fixture(&metadata, [package]).unwrap();
+
+    let checkout = package.manifest_path.parent().unwrap().as_std_path();
+    let replacement = checkout.join("replacement");
+    fs::write(&replacement, b"Replaced terms").unwrap();
+    let replacement = git(checkout, &["hash-object", "-w", "replacement"]);
+    let original = git(checkout, &["rev-parse", "HEAD:terms"]);
+    git(checkout, &["replace", &original, &replacement]);
+    assert_eq!(
+        git(checkout, &["cat-file", "blob", &original]),
+        "Replaced terms"
+    );
+    // Git queries a repository around the checkout, which must not run its program.
+    git(root, &["init", "-q", "--template="]);
+    git(root, &["add", "app/Cargo.toml"]);
+    git(root, &["config", "core.fsmonitor", "echo >started; false"]);
+    let snapshot = collect_fixture(&metadata, [package]).unwrap();
+    assert_eq!(snapshot.files(), expected.files());
+    assert!(!root.join("started").exists());
+
+    // The environment is process-wide, so check it through the binary.
+    #[cfg(feature = "cli")]
+    {
+        let output = root.join("notices");
+        expected.write_to(&output).unwrap();
+        let binary = env!("CARGO_BIN_EXE_cargo-license-notices");
+        let mut command = std::process::Command::new(binary);
+        command
+            .current_dir(root.join("app"))
+            .env("CARGO", env!("CARGO"))
+            .env("CARGO_HOME", root.join("cargo-home"))
+            .env("GIT_CONFIG_GLOBAL", root.join(".fixture-config"))
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .args(["check", "--snapshot"])
+            .arg(&output);
+        for variable in [
+            "GIT_DIR",
+            "GIT_WORK_TREE",
+            "GIT_COMMON_DIR",
+            "GIT_INDEX_FILE",
+            "GIT_OBJECT_DIRECTORY",
+        ] {
+            command.env(variable, root.join("absent"));
+        }
+        // Git's own switch for its tests makes every repository look foreign.
+        command.env("GIT_TEST_ASSUME_DIFFERENT_OWNER", "1");
+        successful(command.output().unwrap());
+    }
+}
+
+#[test]
+fn bundled_and_empty_git_notices_do_not_cover_the_package() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let source = root.join("source");
+    write_fixture(source.join("LICENSE"), b"");
+    write_fixture(source.join("vendor/LICENSE"), b"Bundled code");
+    repository(
+        &source,
+        "[package]\nname='member'\nversion='1.0.0'\nedition='2024'",
+        b"",
+    );
+    git(&source, &["commit", "-qm", "bundled notice"]);
+    create_app(root, "member", &source);
+    cargo(root, &["generate-lockfile"]);
+    let metadata = fixture_metadata(root);
+    let error = collect_fixture(&metadata, &metadata.packages).unwrap_err();
+    assert!(error.to_string().contains("\n  member 1.0.0\n"), "{error}");
 }

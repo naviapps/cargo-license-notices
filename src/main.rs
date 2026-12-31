@@ -28,16 +28,16 @@ enum Operation {
     Check {
         #[command(flatten)]
         selection: Selection,
-        /// Existing notice directory to compare.
-        #[arg(long)]
-        output: Option<PathBuf>,
+        /// Existing snapshot directory to compare.
+        #[arg(long, value_name = "DIR")]
+        snapshot: Option<PathBuf>,
     },
     /// Write original notices into a new directory.
     Collect {
         #[command(flatten)]
         selection: Selection,
-        /// New notice directory to create.
-        #[arg(long)]
+        /// New snapshot directory to create.
+        #[arg(long, value_name = "DIR")]
         output: PathBuf,
     },
 }
@@ -45,22 +45,27 @@ enum Operation {
 #[derive(Args, Default)]
 struct Selection {
     /// Cargo.toml to inspect.
-    #[arg(long)]
+    #[arg(long, value_name = "PATH")]
     manifest_path: Option<PathBuf>,
     /// Cargo configuration override (repeatable).
     #[arg(long, value_name = "KEY=VALUE|PATH")]
     config: Vec<String>,
     /// Workspace package name (repeatable).
-    #[arg(short = 'p', long = "package", conflicts_with = "workspace")]
+    #[arg(
+        short = 'p',
+        long = "package",
+        value_name = "NAME",
+        conflicts_with = "workspace"
+    )]
     packages: Vec<String>,
     /// Select all workspace members.
     #[arg(long)]
     workspace: bool,
     /// Exclude a workspace member (repeatable, requires --workspace).
-    #[arg(long, requires = "workspace")]
+    #[arg(long, value_name = "NAME", requires = "workspace")]
     exclude: Vec<String>,
-    /// Filter Cargo metadata to this target triple and the host (repeatable, also with --build-messages).
-    #[arg(long = "target")]
+    /// Filter Cargo metadata to this target tuple and the host (repeatable). Needs Cargo 1.91 or later.
+    #[arg(long = "target", value_name = "TUPLE")]
     targets: Vec<String>,
     /// Activate Cargo features (repeatable).
     #[arg(short = 'F', long = "features")]
@@ -72,16 +77,16 @@ struct Selection {
     #[arg(long)]
     all_features: bool,
     /// Successful JSON build output; use - for stdin (repeatable).
-    #[arg(long, conflicts_with_all = ["packages", "workspace", "exclude"])]
+    #[arg(long, value_name = "FILE", conflicts_with_all = ["packages", "workspace", "exclude"])]
     build_messages: Vec<PathBuf>,
-    /// Reviewed supplemental registry originals.
-    #[arg(long)]
+    /// Directory of catalog.json and the upstream notices it describes.
+    #[arg(long, value_name = "DIR")]
     supplements: Option<PathBuf>,
-    /// Retained Rust compiler notices.
-    #[arg(long)]
+    /// Directory of retained Rust runtime notices and provenance.json.
+    #[arg(long, value_name = "DIR")]
     runtime: Option<PathBuf>,
     /// Compiler used for the build (required for runtime verification unless set by the environment).
-    #[arg(long)]
+    #[arg(long, value_name = "PATH")]
     rustc: Option<OsString>,
 }
 
@@ -101,26 +106,40 @@ fn main() -> ExitCode {
 }
 
 fn run(cli: Cli) -> Result<()> {
-    let snapshot = match cli.command {
+    match cli.command {
         Operation::Collect { selection, output } => {
-            let snapshot = snapshot(&selection)?;
-            snapshot.write_to(&output)?;
-            snapshot
+            let notices = notices(&selection)?;
+            notices.write_to(&output)?;
+            let (files, packages) = counts(&notices);
+            println!("Collected {files} for {packages}.");
         }
-        Operation::Check { selection, output } => {
-            let snapshot = snapshot(&selection)?;
-            if let Some(output) = output {
-                snapshot.verify_directory(&output)?;
+        Operation::Check {
+            selection,
+            snapshot,
+        } => {
+            let notices = notices(&selection)?;
+            let (files, packages) = counts(&notices);
+            if let Some(directory) = snapshot {
+                notices.verify_directory(&directory)?;
+                println!("Snapshot matches: {files} for {packages}.");
+            } else {
+                println!("Notices available: {files} for {packages}. No snapshot compared.");
             }
-            snapshot
         }
-    };
-    println!(
-        "Verified {} packages and {} files.",
-        snapshot.manifest().packages.len(),
-        snapshot.manifest().files.len()
-    );
+    }
     Ok(())
+}
+
+fn counts(notices: &NoticeSnapshot) -> (String, String) {
+    let count = |number: usize, noun: &str| {
+        let plural = if number == 1 { "" } else { "s" };
+        format!("{number} {noun}{plural}")
+    };
+    let manifest = notices.manifest();
+    (
+        count(manifest.files.len(), "file"),
+        count(manifest.packages.len(), "package"),
+    )
 }
 
 fn runtime_compiler(selection: &Selection) -> Result<OsString> {
@@ -169,7 +188,10 @@ fn metadata_command(selection: &Selection) -> MetadataCommand {
     command
 }
 
-fn selected_graph<'a>(metadata: &'a Metadata, selection: &Selection) -> Result<Vec<&'a Package>> {
+fn reachable_packages<'a>(
+    metadata: &'a Metadata,
+    selection: &Selection,
+) -> Result<Vec<&'a Package>> {
     let workspace = metadata.workspace_packages();
     let roots = if !selection.packages.is_empty() {
         selection
@@ -262,7 +284,7 @@ fn artifacts(paths: &[PathBuf]) -> Result<Vec<Artifact>> {
     Ok(artifacts)
 }
 
-fn snapshot(selection: &Selection) -> Result<NoticeSnapshot> {
+fn notices(selection: &Selection) -> Result<NoticeSnapshot> {
     let rustc = selection
         .runtime
         .as_ref()
@@ -276,7 +298,8 @@ fn snapshot(selection: &Selection) -> Result<NoticeSnapshot> {
         MetadataError::CargoMetadata { .. } | MetadataError::ErrUtf8(_) => {
             "Cargo metadata failed (--locked --offline). Check Cargo.lock and the dependency \
              cache (cargo fetch --locked). Run cargo metadata --format-version 1 --locked --offline \
-             with matching manifest, features, --filter-platform and --config options for details."
+             with matching manifest, features, --filter-platform and --config options and the same \
+             RUSTC for details."
                 .to_owned()
         }
         MetadataError::Json(error) => format!(
@@ -289,9 +312,14 @@ fn snapshot(selection: &Selection) -> Result<NoticeSnapshot> {
         }
     })?;
     let root = metadata.workspace_root.as_std_path().canonicalize()?;
-    let lock = fs::read(root.join("Cargo.lock"))?;
+    let lock_path = root.join("Cargo.lock");
+    let read_lock = || {
+        fs::read(&lock_path)
+            .map_err(|error| format!("Cannot read {}: {error}", lock_path.display()))
+    };
+    let lock = read_lock()?;
     let packages = if artifacts.is_empty() {
-        selected_graph(&metadata, selection)?
+        reachable_packages(&metadata, selection)?
     } else {
         artifact_packages(&metadata, &artifacts)?
     };
@@ -303,14 +331,10 @@ fn snapshot(selection: &Selection) -> Result<NoticeSnapshot> {
     )?;
     if let (Some(directory), Some(rustc)) = (&selection.runtime, rustc) {
         let retained = runtime::read_retained(directory)?;
-        snapshot = snapshot.with_runtime(runtime::capture_runtime(
-            Path::new("."),
-            &rustc,
-            retained,
-            None,
-        )?)?;
+        snapshot =
+            snapshot.with_runtime(runtime::collect(Path::new("."), &rustc, retained, None)?)?;
     }
-    if fs::read(root.join("Cargo.lock"))? != lock {
+    if read_lock()? != lock {
         return Err("Cargo.lock changed during notice collection".into());
     }
     Ok(snapshot)
@@ -336,7 +360,7 @@ mod tests {
                 "",
                 "fixture",
                 format!(
-                    "[workspace]\nmembers=['platform','helper']\n[target.'cfg(target_os=\"{target_os}\")'.dependencies]\nplatform={{path='platform'}}\n"
+                    "[workspace]\nmembers=['platform','helper','other']\n[target.'cfg(target_os=\"{target_os}\")'.dependencies]\nplatform={{path='platform'}}\n[target.'cfg(target_os=\"none\")'.dependencies]\nother={{path='other'}}\n"
                 ),
             ),
             (
@@ -347,6 +371,7 @@ mod tests {
                 ),
             ),
             ("helper", "helper", String::new()),
+            ("other", "other", String::new()),
         ] {
             let directory = root.join(directory);
             fs::create_dir_all(directory.join("src")).unwrap();
@@ -377,7 +402,7 @@ mod tests {
             .env_remove("CARGO_BUILD_TARGET")
             .exec()
             .unwrap();
-        let selected = selected_graph(&metadata, &selection).unwrap();
+        let selected = reachable_packages(&metadata, &selection).unwrap();
         assert_eq!(
             selected
                 .iter()

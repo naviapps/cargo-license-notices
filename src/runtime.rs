@@ -2,7 +2,7 @@
 
 use crate::{
     FileRecord, NoticeFiles, Result, read_regular,
-    source::{check_source_url, hex_digest, strip_output_newline},
+    source::{check_source_url, is_hex_digest, strip_output_newline},
 };
 use serde::Deserialize;
 use std::{
@@ -12,7 +12,8 @@ use std::{
     process::{Command, Stdio},
 };
 
-pub const LIBRARY_NOTICE: &str = "COPYRIGHT-library.html";
+/// File name of the standard library's copyright notice in the compiler's sysroot.
+pub const LIBRARY_NOTICE_NAME: &str = "COPYRIGHT-library.html";
 const PROVENANCE: &str = "provenance.json";
 const ORIGINALS: [&str; 3] = ["COPYRIGHT", "LICENSE-APACHE", "LICENSE-MIT"];
 
@@ -21,13 +22,13 @@ const ORIGINALS: [&str; 3] = ["COPYRIGHT", "LICENSE-APACHE", "LICENSE-MIT"];
 struct Provenance {
     version: String,
     revision: String,
-    files: NoticeRecords,
+    files: RuntimeFileRecords,
     source: Source,
 }
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct NoticeRecords {
+struct RuntimeFileRecords {
     #[serde(rename = "COPYRIGHT")]
     copyright: FileRecord,
     #[serde(rename = "LICENSE-APACHE")]
@@ -56,24 +57,19 @@ pub struct RetainedRuntimeNotices {
 }
 
 impl RetainedRuntimeNotices {
+    /// Rust release recorded in the provenance.
     pub fn version(&self) -> &str {
         &self.version
     }
 
+    /// Full commit ID of the release.
     pub fn revision(&self) -> &str {
         &self.revision
     }
 
+    /// The three retained originals and `provenance.json`, by file name.
     pub fn files(&self) -> &NoticeFiles {
         &self.files
-    }
-
-    pub fn library_notice_size(&self) -> u64 {
-        self.library.bytes
-    }
-
-    pub fn verify_library_notice(&self, bytes: &[u8]) -> Result<()> {
-        verify_record(LIBRARY_NOTICE, &self.library, bytes)
     }
 }
 
@@ -84,8 +80,14 @@ fn verify_record(name: &str, record: &FileRecord, bytes: &[u8]) -> Result<()> {
     Ok(())
 }
 
-/// Read a caller-authenticated provenance file and the exact retained originals.
-/// The inventory consists of the four named files in the supplied directory.
+/// Read `provenance.json` and the three originals retained beside it.
+///
+/// The caller authenticates the provenance. Other files in the directory are
+/// ignored.
+///
+/// # Errors
+///
+/// Returns an error if the provenance is invalid or an original differs from it.
 pub fn read_retained(directory: &Path) -> Result<RetainedRuntimeNotices> {
     let path = directory.join(PROVENANCE);
     let raw = read_regular(&path, 1024 * 1024)?;
@@ -97,10 +99,8 @@ pub fn read_retained(directory: &Path) -> Result<RetainedRuntimeNotices> {
             error.column()
         )
     })?;
-    if !semver::Version::parse(&provenance.version).is_ok_and(|version| version.build.is_empty())
-        || !hex_digest(&provenance.revision, 40)
-    {
-        return Err("Rust runtime provenance requires an exact Rust release and commit".into());
+    if !is_hex_digest(&provenance.revision, 40) {
+        return Err("Rust runtime provenance requires a full commit ID".into());
     }
     check_source_url(&provenance.source.repository)?;
     match (
@@ -108,7 +108,7 @@ pub fn read_retained(directory: &Path) -> Result<RetainedRuntimeNotices> {
         provenance.source.archive_sha256.as_deref(),
     ) {
         (None, None) => (),
-        (Some(url), Some(digest)) if url.starts_with("https://") && hex_digest(digest, 64) => {
+        (Some(url), Some(digest)) if url.starts_with("https://") && is_hex_digest(digest, 64) => {
             check_source_url(url)?;
         }
         _ => return Err("Invalid Rust runtime source archive provenance".into()),
@@ -128,7 +128,7 @@ pub fn read_retained(directory: &Path) -> Result<RetainedRuntimeNotices> {
         }
         files.insert(name.into(), bytes);
     }
-    if records.library.bytes == 0 || !hex_digest(&records.library.sha256, 64) {
+    if records.library.bytes == 0 || !is_hex_digest(&records.library.sha256, 64) {
         return Err("Invalid Rust library notice provenance".into());
     }
     Ok(RetainedRuntimeNotices {
@@ -141,60 +141,63 @@ pub fn read_retained(directory: &Path) -> Result<RetainedRuntimeNotices> {
 
 /// Identity of the compiler whose runtime notice was verified.
 #[derive(Debug)]
-pub struct CompilerEvidence {
+pub struct Compiler {
     version: String,
     revision: String,
     sysroot: PathBuf,
-    report: String,
+    banner: String,
 }
 
-impl CompilerEvidence {
+impl Compiler {
+    /// Rust release reported by the compiler.
     pub fn version(&self) -> &str {
         &self.version
     }
 
+    /// Full commit ID of the release.
     pub fn revision(&self) -> &str {
         &self.revision
     }
 
+    /// First line of the version report.
     pub fn banner(&self) -> &str {
-        self.report
-            .lines()
-            .next()
-            .expect("verified compiler banner")
+        &self.banner
     }
 
+    /// Absolute sysroot that supplied the standard library notice.
     pub fn sysroot(&self) -> &Path {
         &self.sysroot
     }
-
-    pub fn report(&self) -> &str {
-        &self.report
-    }
 }
 
+/// Verified Rust runtime notices and the compiler they belong to.
+///
+/// Add them with [`NoticeSnapshot::with_runtime`](crate::NoticeSnapshot::with_runtime).
 #[derive(Debug)]
 pub struct RuntimeNotices {
-    compiler: CompilerEvidence,
+    compiler: Compiler,
     files: NoticeFiles,
 }
 
 impl RuntimeNotices {
-    pub fn compiler(&self) -> &CompilerEvidence {
+    /// Compiler that supplied the standard library notice.
+    pub fn compiler(&self) -> &Compiler {
         &self.compiler
     }
 
+    /// The four notices and `provenance.json`, by file name.
     pub fn files(&self) -> &NoticeFiles {
         &self.files
     }
 
+    /// Take the files by name.
     pub fn into_files(self) -> NoticeFiles {
         self.files
     }
 }
 
 fn compiler_text(
-    root: &Path,
+    working_directory: &Path,
     rustc: &Path,
     args: [&str; 2],
     environment: Option<&BTreeMap<OsString, OsString>>,
@@ -204,7 +207,7 @@ fn compiler_text(
         command.env_clear().envs(environment);
     }
     let output = command
-        .current_dir(root)
+        .current_dir(working_directory)
         .args(args)
         .env("RUSTUP_AUTO_INSTALL", "0")
         .env("CARGO_NET_OFFLINE", "true")
@@ -231,67 +234,74 @@ fn compiler_text(
 }
 
 fn compiler_field<'a>(report: &'a str, field: &str) -> Result<&'a str> {
-    let mut values = report.lines().filter_map(|line| line.strip_prefix(field));
-    let value = values
-        .next()
+    report
+        .lines()
+        .find_map(|line| line.strip_prefix(field))
         .filter(|value| !value.is_empty())
-        .ok_or_else(|| format!("Rust compiler did not report {field}"))?;
-    if values.next().is_some() {
-        return Err(format!("Rust compiler reported duplicate {field}").into());
-    }
-    Ok(value)
+        .ok_or_else(|| format!("Rust compiler did not report {field}").into())
 }
 
-/// Capture notices from the trusted Rust compiler and consume the retained originals.
+/// Collect notices from the trusted Rust compiler and consume the retained originals.
 ///
-/// Explicit compiler paths such as `./bin/rustc` are joined to the build directory `root`.
+/// Explicit compiler paths such as `./bin/rustc` are joined to `working_directory`,
+/// the directory of the build.
 /// Bare names use the platform's executable search rules. `None` for `environment`
 /// inherits the current environment. Prefer an absolute compiler path when supplying
 /// an environment for a separate build directory, especially on Windows, where
 /// relative `PATH` entries and fallback searches can use the calling process's
 /// working directory and `PATH`.
-pub fn capture_runtime(
-    root: &Path,
+///
+/// # Errors
+///
+/// Returns an error if the compiler cannot be run, or if its release, commit or
+/// installed standard library notice differs from the retained provenance.
+pub fn collect(
+    working_directory: &Path,
     rustc: &OsStr,
     retained: RetainedRuntimeNotices,
     environment: Option<&BTreeMap<OsString, OsString>>,
 ) -> Result<RuntimeNotices> {
-    let root = root.canonicalize().map_err(|error| {
+    let working_directory = working_directory.canonicalize().map_err(|error| {
         format!(
             "Cannot resolve Rust compiler working directory {}: {error}",
-            root.display()
+            working_directory.display()
         )
     })?;
     let rustc = Path::new(rustc);
     // Resolve explicit relative executable paths before changing the child directory.
     let rustc = if rustc.file_name() != Some(rustc.as_os_str()) {
-        root.join(rustc)
+        working_directory.join(rustc)
     } else {
         rustc.to_owned()
     };
 
-    let report = compiler_text(&root, &rustc, ["--version", "--verbose"], environment)?
-        .replace("\r\n", "\n")
-        .replace('\r', "\n");
+    let report = compiler_text(
+        &working_directory,
+        &rustc,
+        ["--version", "--verbose"],
+        environment,
+    )?;
     let version = compiler_field(&report, "release: ")?;
     let revision = compiler_field(&report, "commit-hash: ")?;
-    compiler_field(&report, "host: ")?;
     if version != retained.version() || revision != retained.revision() {
-        return Err("Rust compiler differs from the retained notice release and commit".into());
+        return Err(format!(
+            "Rust compiler {version} ({revision}) differs from the retained notices for {} ({})",
+            retained.version(),
+            retained.revision()
+        )
+        .into());
     }
-    let banner = report
-        .lines()
-        .next()
-        .ok_or("Rust compiler did not report its identity")?;
-    if !banner.starts_with(&format!("rustc {version} ")) {
-        return Err("Rust compiler banner differs from the detected release".into());
-    }
-    let sysroot_text = compiler_text(&root, &rustc, ["--print", "sysroot"], environment)?;
+    let sysroot_text = compiler_text(
+        &working_directory,
+        &rustc,
+        ["--print", "sysroot"],
+        environment,
+    )?;
     let sysroot = PathBuf::from(strip_output_newline(&sysroot_text));
     if !sysroot.is_absolute() {
         return Err("Rust compiler did not report an installed absolute sysroot".into());
     }
-    let path = sysroot.join("share/doc/rust").join(LIBRARY_NOTICE);
+    let path = sysroot.join("share/doc/rust").join(LIBRARY_NOTICE_NAME);
     // Toolchain installations can link to shared documentation. Verify the
     // resolved original against the caller's exact retained digest.
     let path = path.canonicalize().map_err(|error| {
@@ -300,17 +310,17 @@ pub fn capture_runtime(
             path.display()
         )
     })?;
-    let notice = read_regular(&path, retained.library_notice_size())?;
-    retained.verify_library_notice(&notice)?;
+    let notice = read_regular(&path, retained.library.bytes)?;
+    verify_record(LIBRARY_NOTICE_NAME, &retained.library, &notice)?;
     let mut files = retained.files;
-    files.insert(LIBRARY_NOTICE.into(), notice);
+    files.insert(LIBRARY_NOTICE_NAME.into(), notice);
 
     Ok(RuntimeNotices {
-        compiler: CompilerEvidence {
+        compiler: Compiler {
             version: version.into(),
             revision: revision.into(),
             sysroot,
-            report,
+            banner: report.lines().next().unwrap_or_default().into(),
         },
         files,
     })

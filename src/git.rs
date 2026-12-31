@@ -101,11 +101,7 @@ pub(crate) fn collect(
         Some(InheritableField::Value(path)) => {
             let path = manifest_reference(path);
             let path = path.as_ref();
-            if path.is_empty()
-                || path.starts_with('/')
-                || path.contains(['\\', ':'])
-                || path.chars().any(char::is_control)
-            {
+            if path.is_empty() || path.starts_with('/') {
                 return Err(format!("Invalid Git license-file path: {path:?}").into());
             }
             let alias = resolve_path(&logical_directory, path);
@@ -124,8 +120,9 @@ pub(crate) fn collect(
         }
         _ => inherited_license_path,
     };
-    // Search each directory in its own pinned repository. Include nested notices
-    // for the package and direct notices for its ancestors and matching workspaces.
+    tree.mount_submodules_below(&directory)?;
+    // Include nested notices for the package, submodules included, and direct
+    // notices for its ancestors and matching workspaces.
     let mut scopes = BTreeSet::new();
     for ancestor in ancestors(&directory)
         .chain(ancestors(&logical_directory).skip(1))
@@ -134,22 +131,14 @@ pub(crate) fn collect(
         let ResolvedPath::Directory(path) = tree.resolve(ancestor)? else {
             return Err("Expected a Git notice directory".into());
         };
-        let root = tree.repositories[0].join(&path);
-        let repository = tree
-            .repositories
-            .iter()
-            .rposition(|repository| root.starts_with(repository))
-            .ok_or("Missing Git ancestor repository")?;
-        scopes.insert((path, repository));
+        scopes.insert(path);
     }
     let mut selected = BTreeMap::new();
     let mut notice_links = Vec::new();
     for (path, entry) in &tree.entries {
         let in_scope = |matches_path: fn(&str, bool) -> bool| {
-            scopes.iter().any(|(scope, repository)| {
-                entry.repository == *repository
-                    && relative_to(path, scope)
-                        .is_some_and(|path| matches_path(path, scope == &directory))
+            scopes.iter().any(|scope| {
+                relative_to(path, scope).is_some_and(|path| matches_path(path, scope == &directory))
             })
         };
         if !in_scope(is_notice_path) {
@@ -171,6 +160,8 @@ pub(crate) fn collect(
         selected.insert(path.clone(), tree.file_path(path)?);
     }
     let mut notices = Vec::new();
+    // Notices of bundled code in subdirectories do not cover the package itself.
+    let mut has_own_notice = false;
     for (path, original) in selected {
         check_relative_path(&path)?;
         let contents = tree.read_blob(&tree.entries[&original])?;
@@ -180,22 +171,18 @@ pub(crate) fn collect(
             }
             continue;
         }
+        has_own_notice |= license.as_deref() == Some(path.as_str())
+            || scopes.iter().any(|scope| {
+                relative_to(&path, scope).is_some_and(|path| is_notice_path(path, false))
+            });
         let output = format!("git/{revision}/{path}");
-        match files.get(&output) {
-            Some(existing) if existing != &contents => {
-                return Err(format!("Conflicting Git notice: {output}").into());
-            }
-            Some(_) => {}
-            None => {
-                files.insert(output.clone(), contents);
-            }
-        }
+        files.entry(output.clone()).or_insert(contents);
         notices.push(NoticeRecord {
             path: output,
             origin: NoticeOrigin::GitFile { path: original },
         });
     }
-    Ok(notices)
+    Ok(if has_own_notice { notices } else { Vec::new() })
 }
 
 struct GitTree {
@@ -222,10 +209,10 @@ impl TreeEntry {
 
 impl GitTree {
     fn read(directory: &Path, revision: &str) -> Result<Self> {
-        let root = git_directory(directory, "--show-toplevel")?.ok_or("Missing Git worktree")?;
+        let root = rev_parse_path(directory, "--show-toplevel")?.ok_or("Missing Git worktree")?;
         let mut repositories = vec![root];
         while let Some(child) = repositories.last() {
-            let Some(parent) = git_directory(child, "--show-superproject-working-tree")? else {
+            let Some(parent) = rev_parse_path(child, "--show-superproject-working-tree")? else {
                 break;
             };
             if child == &parent || !child.starts_with(&parent) {
@@ -282,8 +269,7 @@ impl GitTree {
             };
             let mut header = std::str::from_utf8(&record[..tab])?.split_ascii_whitespace();
             let mode = header.next().ok_or("Invalid Git tree entry")?;
-            let _kind = header.next().ok_or("Invalid Git tree entry")?;
-            let object = header.next().ok_or("Invalid Git tree entry")?;
+            let object = header.nth(1).ok_or("Invalid Git tree entry")?;
             entries.insert(
                 join_path(prefix, path),
                 TreeEntry {
@@ -301,13 +287,28 @@ impl GitTree {
         if self.repositories.contains(&root) {
             return Ok(());
         }
-        if git_directory(&root, "--show-toplevel")? != Some(root.canonicalize()?) {
+        if rev_parse_path(&root, "--show-toplevel")? != Some(root.canonicalize()?) {
             return Err(format!("Missing Git submodule checkout: {path}").into());
         }
         let revision = &self.entries[path].object;
         let entries = Self::read_entries(&root, revision, path, self.repositories.len())?;
         self.entries.extend(entries);
         self.repositories.push(root);
+        Ok(())
+    }
+
+    /// Cargo checks out submodules recursively, except those with `update = none`.
+    fn mount_submodules_below(&mut self, directory: &str) -> Result<()> {
+        while let Some(path) = self.entries.iter().find_map(|(path, entry)| {
+            let root = self.repositories[0].join(path);
+            (entry.mode == "160000"
+                && relative_to(path, directory).is_some()
+                && !self.repositories.contains(&root)
+                && root.join(".git").exists())
+            .then(|| path.clone())
+        }) {
+            self.mount_submodule(&path)?;
+        }
         Ok(())
     }
 
@@ -321,17 +322,16 @@ impl GitTree {
                 ".." => {
                     resolved
                         .pop()
-                        .ok_or("Git notice link escapes the locked tree")?;
+                        .ok_or_else(|| format!("Git path escapes the locked tree: {path}"))?;
                     continue;
                 }
                 _ => resolved.push(part),
             }
             let current = resolved.join("/");
             check_relative_path(&current)?;
-            let entry = self
-                .entries
-                .get(&current)
-                .ok_or_else(|| format!("Missing Git path in locked tree: {current}"))?;
+            let entry = self.entries.get(&current).ok_or_else(|| {
+                format!("Missing Git path in locked tree: {current} (from {path})")
+            })?;
             match entry.mode.as_str() {
                 "120000" => {
                     links += 1;
@@ -435,12 +435,12 @@ impl GitTree {
         manifest: &TomlManifest,
         matches_workspace: impl Fn(&str, &TomlManifest) -> bool,
     ) -> Result<BTreeSet<String>> {
-        const MISMATCH: &str = "Git workspace inheritance differs from Cargo metadata";
+        let mut workspaces = BTreeSet::new();
         if manifest.workspace.is_some() {
-            if !matches_workspace(directory, manifest) {
-                return Err(MISMATCH.into());
+            if matches_workspace(directory, manifest) {
+                workspaces.insert(directory.to_owned());
             }
-            return Ok(BTreeSet::from([directory.to_owned()]));
+            return Ok(workspaces);
         }
         if let Some(path) = manifest
             .package()
@@ -451,13 +451,12 @@ impl GitTree {
             if document.workspace.is_none() {
                 return Err("Missing Git workspace manifest in locked commit".into());
             }
-            let root = manifest_directory(&path);
-            if !matches_workspace(root, &document) {
-                return Err(MISMATCH.into());
+            let root = parent_directory(&path);
+            if matches_workspace(root, &document) {
+                workspaces.insert(root.to_owned());
             }
-            return Ok(BTreeSet::from([root.to_owned()]));
+            return Ok(workspaces);
         }
-        let mut workspaces = BTreeSet::new();
         for ancestor in ancestors(directory).skip(1) {
             // Cargo can discover the package despite unusable ancestor manifests.
             let Ok(document) = self.manifest(&join_path(ancestor, "Cargo.toml")) else {
@@ -476,7 +475,7 @@ impl GitTree {
                 let Ok(document) = self.manifest(&reference) else {
                     continue;
                 };
-                let root = manifest_directory(&reference);
+                let root = parent_directory(&reference);
                 if document.workspace.is_some() && matches_workspace(root, &document) {
                     workspaces.insert(root.to_owned());
                 }
@@ -486,7 +485,7 @@ impl GitTree {
     }
 }
 
-fn git_directory(directory: &Path, argument: &str) -> Result<Option<PathBuf>> {
+fn rev_parse_path(directory: &Path, argument: &str) -> Result<Option<PathBuf>> {
     let output = run_git(directory, &["rev-parse", argument])?;
     let path = strip_output_newline(std::str::from_utf8(&output)?);
     if path.is_empty() {
@@ -520,8 +519,12 @@ fn checkout_relative_path(directory: &Path, root: &Path) -> Result<String> {
 }
 
 fn run_git(directory: &Path, args: &[&str]) -> Result<Vec<u8>> {
+    // Cargo builds from its cache whoever owns it, such as a restored CI cache.
+    // Without ownership checks, an enclosing repository must not start a program.
+    // Callers such as Git hooks can export variables that select another repository.
     let output = Command::new("git")
         .arg("--no-replace-objects")
+        .args(["-c", "safe.directory=*", "-c", "core.fsmonitor=false"])
         .arg("-C")
         .arg(directory)
         .args(args)
@@ -529,9 +532,11 @@ fn run_git(directory: &Path, args: &[&str]) -> Result<Vec<u8>> {
         .env_remove("GIT_WORK_TREE")
         .env_remove("GIT_COMMON_DIR")
         .env_remove("GIT_INDEX_FILE")
+        .env_remove("GIT_OBJECT_DIRECTORY")
         .env("GIT_NO_LAZY_FETCH", "1")
         .env("GIT_TERMINAL_PROMPT", "0")
-        .output()?;
+        .output()
+        .map_err(|error| format!("Cannot run git, required for Git dependencies: {error}"))?;
     if !output.status.success() {
         return Err(format!("Git {} failed in {}", args[0], directory.display()).into());
     }
@@ -545,17 +550,13 @@ fn workspace_manifest_path(directory: &str, path: &str) -> Result<String> {
     )
 }
 
-fn manifest_directory(path: &str) -> &str {
+fn parent_directory(path: &str) -> &str {
     path.rsplit_once('/').map_or("", |(directory, _)| directory)
 }
 
 fn ancestors(directory: &str) -> impl Iterator<Item = &str> {
     std::iter::successors(Some(directory), |directory| {
-        (!directory.is_empty()).then(|| {
-            directory
-                .rsplit_once('/')
-                .map_or("", |(ancestor, _)| ancestor)
-        })
+        (!directory.is_empty()).then(|| parent_directory(directory))
     })
 }
 

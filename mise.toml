@@ -5,14 +5,16 @@ idiomatic_version_file_enable_tools = ["rust"]
 dprint = "0.67.2"
 
 [tasks.check]
-description = "Check format and verify license notice collection"
+description = "Check format, lint, tests and documentation"
 run = [
   "dprint check",
   "cargo fmt --check",
   "cargo clippy --locked --all-targets -- -D warnings",
   "cargo clippy --locked --no-default-features --all-targets -- -D warnings",
   "cargo test --locked",
+  "cargo doc --locked --no-deps",
 ]
+env = { RUSTDOCFLAGS = "-D warnings" }
 
 [tasks.format]
 run = [

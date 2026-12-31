@@ -1,13 +1,15 @@
 [package]
 name = "cargo-license-notices"
-version = "0.1.0"
+version = "0.1.1"
 categories = ["development-tools::cargo-plugins", "command-line-utilities"]
 edition = "2024"
+include = ["src/**", "tests/**", "README.md", "LICENSE"]
 keywords = ["license", "notice", "cargo", "copyright"]
 license = "MIT"
+publish = ["crates-io"]
 repository = "https://github.com/naviapps/cargo-license-notices"
-rust-version = "1.99.1"
-description = "Collect original license notices for Rust dependencies and compiler runtimes"
+rust-version = "1.98"
+description = "Collect original license notices for Rust dependencies and the Rust runtime"
 
 [features]
 default = ["cli"]
@@ -25,9 +27,8 @@ clap = { version = "4.6.10", features = ["derive"], optional = true }
 flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
 hex = "0.4"
 percent-encoding = "2.3.2"
-semver = "1"
-serde = { version = "1", features = ["derive"] }
-serde_json = "1"
+serde = { version = "1.0.228", features = ["derive"] }
+serde_json = "1.0.149"
 sha2 = "0.11"
 tar = { version = "0.4.47", default-features = false }
 tempfile = "3.27"

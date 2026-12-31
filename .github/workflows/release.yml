@@ -60,26 +60,12 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          notes=$(mktemp)
           version=${GITHUB_REF_NAME#v}
-          cat > "$notes" <<EOF
-          ## Install
-
-          ### crates.io
-
-          \`\`\`sh
-          cargo install --locked cargo-license-notices --version $version
-          \`\`\`
-
-          ### Git
-
-          \`\`\`sh
-          cargo install --locked --git https://github.com/naviapps/cargo-license-notices.git --tag $GITHUB_REF_NAME
-          \`\`\`
-          EOF
           args=()
           if [[ "${version%%+*}" == *-* ]]; then
             args+=(--prerelease)
           fi
-          gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" \
-            --verify-tag --title "$GITHUB_REF_NAME" --generate-notes --notes-file "$notes" "${args[@]}"
+          gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --verify-tag \
+            --title "$GITHUB_REF_NAME" --generate-notes \
+            --notes "Available on [crates.io](https://crates.io/crates/cargo-license-notices/$version). See the [library documentation](https://docs.rs/cargo-license-notices/$version/cargo_license_notices/)." \
+            "${args[@]}"

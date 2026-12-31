@@ -1,9 +1,6 @@
 mod common;
 
-use cargo_license_notices::{
-    NoticeFiles, NoticeOrigin, artifact_packages, collect, read_build_artifacts,
-    validate_output_paths, write_files,
-};
+use cargo_license_notices::{NoticeOrigin, artifact_packages, collect, read_build_artifacts};
 use cargo_metadata::{Metadata, Package};
 use common::{cargo_command, git, successful, write_fixture};
 use flate2::{Compression, write::GzEncoder};
@@ -90,16 +87,16 @@ fn collects_locked_archive_originals_and_reviewed_supplements() {
     let upstream = b"reviewed upstream original\r\n";
     let unused_upstream = b"unused upstream original\r\n";
     let upstream_revision = "a".repeat(64);
-    write_fixture(supplements.join("originals/NOTICE"), upstream);
-    let unused_original = supplements.join("originals/other/NOTICE");
+    write_fixture(supplements.join("upstream/NOTICE"), upstream);
+    let unused_original = supplements.join("upstream/other/NOTICE");
     write_fixture(&unused_original, unused_upstream);
     let catalog_path = supplements.join("catalog.json");
     let catalog = json!({
-        "schema_version": 1,
+        "schema_version": 2,
         "packages": [{"name":"sample","version":"1.0.0","source":SOURCE,"checksum":checksum,
-            "files":["NOTICE"],"archive_notices":[{"kind":"span","path":"vendor/library.h","offset":0,"length":14,"output":"vendor/NOTICE"}]},
-            {"name":"other","version":"2.0.0","source":SOURCE,"checksum":"b".repeat(64),"files":["NOTICE","other/NOTICE"]}],
-        "files": {
+            "upstream_notices":["NOTICE"],"archive_notices":[{"kind":"span","path":"vendor/library.h","offset":0,"length":14,"output":"vendor/NOTICE"}]},
+            {"name":"other","version":"2.0.0","source":SOURCE,"checksum":"b".repeat(64),"upstream_notices":["NOTICE","other/NOTICE"]}],
+        "upstream_files": {
             "NOTICE":{"repository":"https://example.invalid/source","revision":upstream_revision,"path":"NOTICE","sha256":digest(upstream)},
             "other/NOTICE":{"repository":"https://example.invalid/other","revision":upstream_revision,"path":"NOTICE","sha256":digest(unused_upstream)}
         }
@@ -117,7 +114,7 @@ fn collects_locked_archive_originals_and_reviewed_supplements() {
     let error = collect(&lock_bytes, [&package], &[], Some(&supplements)).unwrap_err();
     assert_eq!(
         error.to_string(),
-        "Registry supplement hash mismatch: other/NOTICE"
+        "Upstream file is empty or differs from its digest: other/NOTICE"
     );
     write_fixture(&unused_original, unused_upstream);
     let snapshot = collect(&lock_bytes, [&package], &[], Some(&supplements)).unwrap();
@@ -131,11 +128,11 @@ fn collects_locked_archive_originals_and_reviewed_supplements() {
             .values()
             .any(|bytes| bytes == b"Original terms\r\n")
     );
-    assert_eq!(snapshot.files()["supplements/NOTICE"], upstream);
-    assert!(!snapshot.files().contains_key("supplements/other/NOTICE"));
+    assert_eq!(snapshot.files()["upstream/NOTICE"], upstream);
+    assert!(!snapshot.files().contains_key("upstream/other/NOTICE"));
     assert!(record.notices.iter().any(|notice| {
-        notice.path == "supplements/NOTICE"
-            && matches!(&notice.origin, NoticeOrigin::UpstreamGit { repository, revision, path }
+        notice.path == "upstream/NOTICE"
+            && matches!(&notice.origin, NoticeOrigin::UpstreamFile { repository, revision, path }
                 if repository == "https://example.invalid/source" && revision == &upstream_revision && path == "NOTICE")
     }));
     for (path, expected) in [
@@ -185,27 +182,14 @@ fn collects_locked_archive_originals_and_reviewed_supplements() {
         .unwrap_err()
         .to_string();
     assert!(error.contains(&format!(
-        "Invalid registry supplement catalog {} at line 2 column ",
+        "Invalid supplemental catalog {} at line 2 column ",
         catalog_path.display()
     )));
     assert!(!error.contains("example-secret"));
-    let provenance = &catalog["files"]["NOTICE"];
-    let unused_provenance = &catalog["files"]["other/NOTICE"];
-    let packages = &catalog["packages"];
-    fs::write(
-        &catalog_path,
-        format!(
-            r#"{{"schema_version":1,"packages":{packages},"files":{{"NOTICE":{provenance},"NOTICE":{provenance},"other/NOTICE":{unused_provenance}}}}}"#
-        ),
-    )
-    .unwrap();
-    let error = collect(&lock_bytes, [&package], &[], Some(&supplements))
-        .unwrap_err()
-        .to_string();
-    assert!(error.contains("Invalid registry supplement catalog"));
     fs::write(&catalog_path, serde_json::to_vec(&catalog).unwrap()).unwrap();
     fs::write(&path, b"changed archive").unwrap();
-    assert!(collect(&lock_bytes, [&package], &[], Some(&supplements)).is_err());
+    let error = collect(&lock_bytes, [&package], &[], Some(&supplements)).unwrap_err();
+    assert!(error.to_string().contains("checksum mismatch"), "{error}");
 }
 
 #[test]
@@ -228,7 +212,7 @@ fn collects_normalized_registry_paths_with_exact_origins() {
     );
     let supplements = temp.path().join("supplements");
     let mut catalog = json!({
-        "schema_version": 1,
+        "schema_version": 2,
         "packages": [{
             "name": "sample", "version": "1.0.0", "source": SOURCE, "checksum": checksum,
             "archive_notices": [
@@ -415,6 +399,19 @@ fn collects_and_validates_explicit_registry_license_paths() {
         assert!(error.to_string().contains(expected), "{error}");
     }
 
+    for (fields, expected) in [
+        (
+            "version='1.0.0'\nlicense-file=''",
+            "Invalid license-file path",
+        ),
+        ("version='2.0.0'", "does not contain the locked package"),
+        ("version.workspace=true", "not resolved"),
+    ] {
+        let manifest = format!("[package]\nname='sample'\n{fields}");
+        let error = collect_archive(manifest.as_bytes(), &[]).unwrap_err();
+        assert!(error.to_string().contains(expected), "{error}");
+    }
+
     let manifest_bytes = b"[package]\nname='sample'\nversion='1.0.0'\nlicense-file='Cargo.toml'";
     let snapshot = collect_archive(manifest_bytes, &[]).unwrap();
     let notices = &snapshot.manifest().packages[0].notices;
@@ -464,71 +461,7 @@ fn invalid_registry_manifest_does_not_disclose_credentials() {
     )
     .unwrap_err()
     .to_string();
-    assert_eq!(error, "Invalid registry archive manifest");
-}
-
-#[test]
-fn collects_and_validates_inherited_registry_fields() {
-    let temp = tempfile::tempdir().unwrap();
-    let (manifest, archive_path) = registry_fixture(temp.path(), "1.0.0");
-    let package = package(&manifest, SOURCE, "1.0.0");
-    let collect_fields = |fields: &str| {
-        let manifest_bytes = format!(
-            "[package]\nname='sample'\nversion.workspace=true\nlicense-file.workspace=true\n[workspace.package]\n{fields}"
-        );
-        let checksum = write_archive(
-            &archive_path,
-            &[
-                ("Cargo.toml", manifest_bytes.as_bytes()),
-                ("legal//./Terms", b"Original terms\r\n"),
-                ("NOTICE", b"Other notice"),
-            ],
-        );
-        collect(
-            &lock(SOURCE, "1.0.0", Some(&checksum)),
-            [&package],
-            &[],
-            None,
-        )
-    };
-    let snapshot = collect_fields("version='1.0.0'\nlicense-file='legal/Terms'").unwrap();
-    let notice = snapshot.manifest().packages[0]
-        .notices
-        .iter()
-        .find(|notice| matches!(&notice.origin, NoticeOrigin::RegistryFile { archive_path } if archive_path == "legal//./Terms"))
-        .unwrap();
-    assert!(notice.path.ends_with("/legal/Terms"));
-    assert_eq!(snapshot.files()[&notice.path], b"Original terms\r\n");
-    for (fields, expected) in [
-        (
-            "license-file='legal/Terms'",
-            "Missing inherited registry version",
-        ),
-        (
-            "version=1\nlicense-file='legal/Terms'",
-            "Invalid registry archive manifest",
-        ),
-        (
-            "version='2.0.0'\nlicense-file='legal/Terms'",
-            "Registry archive does not contain the locked package",
-        ),
-        ("version='1.0.0'", "Missing inherited registry license-file"),
-        (
-            "version='1.0.0'\nlicense-file=1",
-            "Invalid registry archive manifest",
-        ),
-        (
-            "version='1.0.0'\nlicense-file=''",
-            "Invalid license-file path: \"\"",
-        ),
-        (
-            "version='1.0.0'\nlicense-file='missing'",
-            "Missing or empty required archive notice: missing",
-        ),
-    ] {
-        let error = collect_fields(fields).unwrap_err();
-        assert!(error.to_string().contains(expected), "{error}");
-    }
+    assert_eq!(error, "sample 1.0.0: Invalid registry archive manifest");
 }
 
 #[test]
@@ -814,7 +747,6 @@ fn actual_cargo_metadata_and_build_messages_agree() {
     }
     for malformed in [
         r#"{"message":{}}"#,
-        r#"{"reason":"unknown"}"#,
         r#"{"reason":"compiler-message","reason":"compiler-message"}"#,
         r#"{"reason":"compiler-message","message":[0,]}"#,
         r#"{"reason":"compiler-artifact"}"#,
@@ -827,8 +759,12 @@ fn actual_cargo_metadata_and_build_messages_agree() {
             "{malformed}"
         );
     }
+    let started = r#"{"reason":"build-started","run_id":"1"}"#;
     assert_eq!(
-        read_build_artifacts(Cursor::new(format!("Wrapper text\n{messages}Finished\n"))).unwrap(),
+        read_build_artifacts(Cursor::new(format!(
+            "Wrapper text\n{started}\n{messages}Finished\n"
+        )))
+        .unwrap(),
         artifacts,
     );
     assert!(artifact_packages(&metadata, &[]).is_err());
@@ -857,31 +793,181 @@ fn actual_cargo_metadata_and_build_messages_agree() {
 }
 
 #[test]
-fn output_is_portable_and_does_not_overwrite_existing_files() {
-    assert!(validate_output_paths(["a/b/NOTICE", "a/b/LICENSE"]).is_ok());
-    assert!(validate_output_paths(["../LICENSE"]).is_err());
-    for paths in [
-        ["a/NOTICE", "A/license"],
-        ["notice", "notice/file"],
-        ["notice", "NOTICE/file"],
-        ["LICENSE", "LICENSE"],
-        ["café/LICENSE", "cafe\u{301}/NOTICE"],
-        // Older normalization tables miss these combining mark reorderings.
-        ["x\u{301}\u{8e3}", "x\u{8e3}\u{301}"],
-        ["x\u{301}\u{1abf}", "x\u{1abf}\u{301}"],
-        ["Straße", "STRAẞE"],
-        ["i/NOTICE", "ı/terms"],
-    ] {
-        assert!(validate_output_paths(paths).is_err(), "{paths:?}");
-        assert!(
-            validate_output_paths(paths.into_iter().rev()).is_err(),
-            "{paths:?}"
+fn verification_names_every_difference_from_the_snapshot() {
+    let temp = tempfile::tempdir().unwrap();
+    let (manifest, path) = registry_fixture(temp.path(), "1.0.0");
+    let checksum = write_archive(
+        &path,
+        &[
+            ("Cargo.toml", b"[package]\nname='sample'\nversion='1.0.0'"),
+            ("LICENSE-APACHE", b"Apache original"),
+            ("LICENSE-MIT", b"MIT original"),
+            ("NOTICE", b"Notice original"),
+            ("vendor/LICENSE", b"Vendor original"),
+        ],
+    );
+    let package = package(&manifest, SOURCE, "1.0.0");
+    let lock = lock(SOURCE, "1.0.0", Some(&checksum));
+    let snapshot = collect(&lock, [&package], &[], None).unwrap();
+    let root = snapshot.manifest().packages[0].notices[0]
+        .path
+        .rsplit_once('/')
+        .unwrap()
+        .0
+        .to_owned();
+    let output = temp.path().join("notices");
+    snapshot.write_to(&output).unwrap();
+    snapshot.verify_directory(&output).unwrap();
+
+    let directory = output.join(&root);
+    // Same length, then longer than the original.
+    fs::write(directory.join("LICENSE-MIT"), b"mit original").unwrap();
+    fs::write(directory.join("NOTICE"), b"Notice original and more").unwrap();
+    fs::remove_file(directory.join("LICENSE-APACHE")).unwrap();
+    fs::remove_dir_all(directory.join("vendor")).unwrap();
+    fs::create_dir(directory.join("empty")).unwrap();
+    fs::write(output.join("extra"), b"").unwrap();
+    let error = snapshot.verify_directory(&output).unwrap_err().to_string();
+    let mut lines = error.lines();
+    assert_eq!(
+        lines.next().unwrap(),
+        format!(
+            "Snapshot {} differs from the selected notices:",
+            output.display()
+        )
+    );
+    assert_eq!(
+        lines.collect::<Vec<_>>(),
+        [
+            "  extra: \"extra\"".to_owned(),
+            format!("  missing: \"{root}/LICENSE-APACHE\""),
+            format!("  changed: \"{root}/LICENSE-MIT\""),
+            format!("  changed: \"{root}/NOTICE\""),
+            format!("  extra: \"{root}/empty\""),
+            format!("  missing: \"{root}/vendor/LICENSE\""),
+        ]
+    );
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::symlink;
+
+        let output = temp.path().join("linked-notices");
+        snapshot.write_to(&output).unwrap();
+        let directory = output.join(&root);
+        let original = temp.path().join("original");
+        fs::rename(directory.join("NOTICE"), &original).unwrap();
+        symlink(&original, directory.join("NOTICE")).unwrap();
+        let vendor = temp.path().join("vendor");
+        fs::rename(directory.join("vendor"), &vendor).unwrap();
+        symlink(&vendor, directory.join("vendor")).unwrap();
+        let error = snapshot.verify_directory(&output).unwrap_err().to_string();
+        assert_eq!(
+            error.lines().skip(1).collect::<Vec<_>>(),
+            ["NOTICE", "vendor"].map(|name| format!("  linked: \"{root}/{name}\""))
         );
     }
+
+    let absent = temp.path().join("absent");
+    let error = snapshot.verify_directory(&absent).unwrap_err().to_string();
+    assert!(error.contains(&absent.display().to_string()), "{error}");
+}
+
+#[test]
+fn missing_notices_are_reported_for_every_package() {
     let temp = tempfile::tempdir().unwrap();
-    let output = temp.path().join("notices");
-    let files = NoticeFiles::from([("LICENSE".into(), b"original".to_vec())]);
-    write_files(&output, &files).unwrap();
-    assert!(write_files(&output, &NoticeFiles::new()).is_err());
-    assert_eq!(fs::read(output.join("LICENSE")).unwrap(), b"original");
+    let mut lock_bytes = b"version = 4\n".to_vec();
+    let packages = ["1.0.0", "2.0.0", "3.0.0", "4.0.0"].map(|version| {
+        let (manifest, path) = registry_fixture(temp.path(), version);
+        let cargo_toml = format!("[package]\nname='sample'\nversion='{version}'\nlicense='MIT'");
+        let mut files = vec![("Cargo.toml", cargo_toml.as_bytes())];
+        if version == "1.0.0" {
+            files.push(("LICENSE", b""));
+        }
+        if version == "2.0.0" {
+            files.push(("LICENSE", b"Original"));
+        }
+        if version == "3.0.0" {
+            files.push(("vendor/LICENSE", b"Bundled code"));
+        }
+        if version == "4.0.0" {
+            files.push(("LICENSES/MIT.txt", b"Original"));
+        }
+        let checksum = write_archive(&path, &files);
+        lock_bytes.extend(
+            format!(
+                "[[package]]\nname='sample'\nversion='{version}'\nsource='{SOURCE}'\nchecksum='{checksum}'\n"
+            )
+            .as_bytes(),
+        );
+        package(&manifest, SOURCE, version)
+    });
+    let error = collect(&lock_bytes, &packages, &[], None)
+        .unwrap_err()
+        .to_string();
+    assert!(
+        error.starts_with(
+            "Missing original notices for these packages:\n  sample 1.0.0\n  sample 3.0.0\n"
+        ),
+        "{error}"
+    );
+    assert!(error.contains("--supplements"));
+}
+
+#[test]
+fn supplements_cover_packages_without_their_own_notice() {
+    let source = "sparse+https://example.invalid/index/";
+    let temp = tempfile::tempdir().unwrap();
+    let (manifest, path) = registry_fixture(temp.path(), "1.0.0");
+    let checksum = write_archive(
+        &path,
+        &[("Cargo.toml", b"[package]\nname='sample'\nversion='1.0.0'")],
+    );
+    let supplements = temp.path().join("supplements");
+    write_fixture(supplements.join("upstream/NOTICE"), b"Original");
+    let mut catalog = json!({
+        "schema_version": 2,
+        "packages": [{"name": "sample", "version": "1.0.0", "source": source, "checksum": checksum, "upstream_notices": ["NOTICE"]}],
+        "upstream_files": {"NOTICE": {"repository": "https://example.invalid/source", "revision": "a".repeat(40), "path": "NOTICE", "sha256": digest(b"Original")}}
+    });
+    let collect_catalog = |catalog: &serde_json::Value| {
+        write_fixture(supplements.join("catalog.json"), catalog.to_string());
+        collect(
+            &lock(source, "1.0.0", Some(&checksum)),
+            [&package(&manifest, source, "1.0.0")],
+            &[],
+            Some(&supplements),
+        )
+    };
+    let snapshot = collect_catalog(&catalog).unwrap();
+    assert_eq!(snapshot.manifest().files.len(), 1);
+    for (field, value) in [
+        ("/schema_version", json!(1)),
+        ("/packages/0/checksum", json!("b".repeat(64))),
+        (
+            "/upstream_files/NOTICE/repository",
+            json!("https://user:secret@example.invalid/source"),
+        ),
+        ("/upstream_files/NOTICE/revision", json!("a".repeat(39))),
+        ("/upstream_files/NOTICE/path", json!("../NOTICE")),
+    ] {
+        let mut invalid = catalog.clone();
+        *invalid.pointer_mut(field).unwrap() = value;
+        let error = collect_catalog(&invalid).unwrap_err().to_string();
+        assert!(!error.contains("secret"), "{error}");
+    }
+    catalog["upstream_files"]["unused"] = catalog["upstream_files"]["NOTICE"].clone();
+    let error = collect_catalog(&catalog).unwrap_err();
+    assert_eq!(error.to_string(), "Unused upstream file: \"unused\"");
+}
+
+#[test]
+fn sources_with_credentials_are_rejected_without_disclosing_them() {
+    let locked = "registry+https://user:secret@example.invalid/index";
+    let package = package(Path::new("Cargo.toml"), locked, "1.0.0");
+    let error = collect(&lock(locked, "1.0.0", Some("")), [&package], &[], None).unwrap_err();
+    assert_eq!(
+        error.to_string(),
+        "sample 1.0.0: Notice sources require credential-free URLs"
+    );
 }

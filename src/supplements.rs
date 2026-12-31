@@ -1,15 +1,10 @@
 use crate::{
     NoticeFiles, NoticeOrigin, NoticeRecord, PackageIdentity, Result, check_relative_path,
-    read_regular, sha256_hex,
-    source::{hex_digest, is_git_revision},
+    read_regular, sha256_hex, source::is_git_revision,
 };
-use serde::{
-    Deserialize, Deserializer,
-    de::{MapAccess, Visitor},
-};
+use serde::Deserialize;
 use std::{
     collections::{BTreeMap, BTreeSet},
-    fmt,
     path::Path,
 };
 
@@ -21,8 +16,8 @@ const MAX_NOTICE_BYTES: u64 = 64 * 1024 * 1024;
 struct Catalog {
     schema_version: u32,
     packages: Vec<SupplementalPackage>,
-    #[serde(default, deserialize_with = "deserialize_originals")]
-    files: BTreeMap<String, UpstreamFile>,
+    #[serde(default)]
+    upstream_files: BTreeMap<String, UpstreamFile>,
 }
 
 #[derive(Deserialize)]
@@ -33,7 +28,7 @@ pub(crate) struct SupplementalPackage {
     source: String,
     checksum: String,
     #[serde(default)]
-    files: Vec<String>,
+    upstream_notices: Vec<String>,
     #[serde(default)]
     pub(crate) archive_notices: Vec<ArchiveSelection>,
 }
@@ -87,38 +82,9 @@ struct UpstreamFile {
     sha256: String,
 }
 
-fn deserialize_originals<'de, D: Deserializer<'de>>(
-    deserializer: D,
-) -> std::result::Result<BTreeMap<String, UpstreamFile>, D::Error> {
-    struct Originals;
-
-    impl<'de> Visitor<'de> for Originals {
-        type Value = BTreeMap<String, UpstreamFile>;
-
-        fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-            formatter.write_str("an object with distinct keys")
-        }
-
-        fn visit_map<A: MapAccess<'de>>(
-            self,
-            mut access: A,
-        ) -> std::result::Result<Self::Value, A::Error> {
-            let mut entries = BTreeMap::new();
-            while let Some((key, value)) = access.next_entry()? {
-                if entries.insert(key, value).is_some() {
-                    return Err(serde::de::Error::custom("Duplicate provenance field"));
-                }
-            }
-            Ok(entries)
-        }
-    }
-
-    deserializer.deserialize_map(Originals)
-}
-
 pub(crate) struct Supplements {
     packages: BTreeMap<PackageIdentity, SupplementalPackage>,
-    originals: BTreeMap<String, (UpstreamFile, Vec<u8>)>,
+    upstream_files: BTreeMap<String, (UpstreamFile, Vec<u8>)>,
 }
 
 impl Supplements {
@@ -130,37 +96,47 @@ impl Supplements {
         let bytes = read_regular(&path, MAX_CATALOG_BYTES)?;
         let catalog: Catalog = serde_json::from_slice(&bytes).map_err(|error| {
             format!(
-                "Invalid registry supplement catalog {} at line {} column {}",
+                "Invalid supplemental catalog {} at line {} column {}",
                 path.display(),
                 error.line(),
                 error.column()
             )
         })?;
-        if catalog.schema_version != 1 {
-            return Err("Unsupported registry supplement catalog schema".into());
+        if catalog.schema_version != 2 {
+            return Err("Unsupported supplemental catalog schema".into());
         }
         let mut packages = BTreeMap::new();
-        let mut owned = BTreeSet::new();
+        let mut used = BTreeSet::new();
         for package in catalog.packages {
-            if !(package.source.starts_with("registry+") || package.source.starts_with("sparse+"))
-                || (package.files.is_empty() && package.archive_notices.is_empty())
-                || !hex_digest(&package.checksum, 64)
-            {
-                return Err("Invalid registry supplement package".into());
+            let invalid = |reason: &str| {
+                format!(
+                    "Invalid supplemental package {} {}: {reason}",
+                    package.name, package.version
+                )
+            };
+            if !(package.source.starts_with("registry+") || package.source.starts_with("sparse+")) {
+                return Err(invalid("expected a registry source").into());
+            }
+            if package.upstream_notices.is_empty() && package.archive_notices.is_empty() {
+                return Err(invalid("no notices listed").into());
             }
             let mut outputs = BTreeSet::new();
             for selection in &package.archive_notices {
-                selection.validate()?;
+                selection
+                    .validate()
+                    .map_err(|error| invalid(&error.to_string()))?;
                 if !outputs.insert(selection.output_path()) {
-                    return Err("Duplicate supplemental archive notice path".into());
+                    return Err(invalid("duplicate archive notice path").into());
                 }
             }
             let mut references = BTreeSet::new();
-            for path in &package.files {
-                if !catalog.files.contains_key(path) || !references.insert(path) {
-                    return Err("Invalid registry supplement file reference".into());
+            for path in &package.upstream_notices {
+                if !catalog.upstream_files.contains_key(path) || !references.insert(path) {
+                    return Err(
+                        invalid(&format!("unknown or duplicate upstream file {path:?}")).into(),
+                    );
                 }
-                owned.insert(path.clone());
+                used.insert(path.clone());
             }
             let identity = PackageIdentity {
                 name: package.name.clone(),
@@ -168,37 +144,39 @@ impl Supplements {
                 source: package.source.clone(),
             };
             if locked.get(&identity).and_then(Option::as_deref) != Some(package.checksum.as_str()) {
-                return Err(format!(
-                    "Registry supplement does not match Cargo.lock: {} {}",
-                    identity.name, identity.version
-                )
-                .into());
+                return Err(invalid("source or checksum differs from Cargo.lock").into());
             }
-            if packages.insert(identity, package).is_some() {
-                return Err("Duplicate registry supplement package identity".into());
+            if packages.contains_key(&identity) {
+                return Err(invalid("listed more than once").into());
             }
+            packages.insert(identity, package);
         }
-        if owned.len() != catalog.files.len() {
-            return Err("Unreferenced registry supplement file".into());
+        if let Some(path) = catalog
+            .upstream_files
+            .keys()
+            .find(|path| !used.contains(*path))
+        {
+            return Err(format!("Unused upstream file: {path:?}").into());
         }
-        let mut originals = BTreeMap::new();
-        for (path, file) in catalog.files {
+        let mut upstream_files = BTreeMap::new();
+        for (path, file) in catalog.upstream_files {
             check_relative_path(&path)?;
             check_relative_path(&file.path)?;
             crate::source::check_source_url(&file.repository)?;
-            if !is_git_revision(&file.revision) || !hex_digest(&file.sha256, 64) {
-                return Err(format!("Invalid upstream source for {path}").into());
+            if !is_git_revision(&file.revision) {
+                return Err(format!("Expected a full upstream commit for {path}").into());
             }
-            let contents =
-                read_regular(&directory.join("originals").join(&path), MAX_NOTICE_BYTES)?;
+            let contents = read_regular(&directory.join("upstream").join(&path), MAX_NOTICE_BYTES)?;
             if contents.is_empty() || sha256_hex(&contents) != file.sha256 {
-                return Err(format!("Registry supplement hash mismatch: {path}").into());
+                return Err(
+                    format!("Upstream file is empty or differs from its digest: {path}").into(),
+                );
             }
-            originals.insert(path, (file, contents));
+            upstream_files.insert(path, (file, contents));
         }
         Ok(Self {
             packages,
-            originals,
+            upstream_files,
         })
     }
 
@@ -212,15 +190,15 @@ impl Supplements {
         files: &mut NoticeFiles,
     ) -> Vec<NoticeRecord> {
         let mut notices = Vec::new();
-        for path in &package.files {
-            let (source, contents) = &self.originals[path];
-            let path = format!("supplements/{path}");
+        for path in &package.upstream_notices {
+            let (source, contents) = &self.upstream_files[path];
+            let path = format!("upstream/{path}");
             files
                 .entry(path.clone())
                 .or_insert_with(|| contents.clone());
             notices.push(NoticeRecord {
                 path,
-                origin: NoticeOrigin::UpstreamGit {
+                origin: NoticeOrigin::UpstreamFile {
                     repository: source.repository.clone(),
                     revision: source.revision.clone(),
                     path: source.path.clone(),

@@ -5,7 +5,7 @@ use crate::{
     supplements::{ArchiveSelection, Supplements},
 };
 use cargo_metadata::Package;
-use cargo_util_schemas::manifest::{InheritableField, TomlManifest};
+use cargo_util_schemas::manifest::TomlManifest;
 use flate2::read::GzDecoder;
 use std::{
     borrow::Cow,
@@ -31,12 +31,12 @@ pub(crate) fn collect(
     files: &mut NoticeFiles,
 ) -> Result<Vec<NoticeRecord>> {
     let root = format!("{}-{}", identity.name, identity.version);
-    let archive_path = archive_path(package.manifest_path.as_std_path(), &root)?;
-    let archive = read_regular(&archive_path, MAX_ARCHIVE_BYTES)?;
+    let archive_file = locate_archive(package.manifest_path.as_std_path(), &root)?;
+    let archive = read_regular(&archive_file, MAX_ARCHIVE_BYTES)?;
     if sha256_hex(&archive) != checksum {
         return Err(format!(
             "Registry archive checksum mismatch: {}",
-            archive_path.display()
+            archive_file.display()
         )
         .into());
     }
@@ -57,29 +57,18 @@ pub(crate) fn collect(
     let package = manifest
         .package()
         .ok_or("Registry archive has no package manifest")?;
-    let workspace_package = manifest
-        .workspace
-        .as_ref()
-        .and_then(|workspace| workspace.package.as_ref());
-    let version = inherited_value(
-        package.version.as_ref(),
-        workspace_package.and_then(|package| package.version.as_ref()),
-        "Missing inherited registry version",
-    )?
-    .map(ToString::to_string)
-    .unwrap_or_else(|| "0.0.0".to_owned());
+    let version = package
+        .normalized_version()?
+        .map_or_else(|| "0.0.0".to_owned(), ToString::to_string);
     if package.name.as_ref().map(|name| name.as_str()) != Some(identity.name.as_str())
         || version != identity.version
     {
         return Err("Registry archive does not contain the locked package".into());
     }
-    let license = inherited_value(
-        package.license_file.as_ref(),
-        workspace_package.and_then(|package| package.license_file.as_ref()),
-        "Missing inherited registry license-file",
-    )?
-    .map(|path| resolve_path("", &manifest_reference(path)))
-    .transpose()?;
+    let license = package
+        .normalized_license_file()?
+        .map(|path| resolve_path("", &manifest_reference(path)))
+        .transpose()?;
     if let Some(path) = &license {
         if !originals.contains_key(path) {
             originals.extend(read_selected(&archive, &root, |candidate| {
@@ -101,7 +90,7 @@ pub(crate) fn collect(
         } = selection
         {
             let start = usize::try_from(*offset)?;
-            let end = usize::try_from(offset.checked_add(*length).ok_or("Invalid archive span")?)?;
+            let end = usize::try_from(offset + length)?;
             let span = original
                 .contents
                 .get(start..end)
@@ -118,6 +107,8 @@ pub(crate) fn collect(
             )?);
         }
     }
+    // Notices of bundled code in subdirectories do not cover the package itself.
+    let mut has_own_notice = supplemental.is_some();
     for (path, original) in originals {
         let explicit = selections.iter().any(|selection| matches!(selection, ArchiveSelection::File { path: selected } if selected == &path));
         if original.contents.is_empty()
@@ -125,6 +116,7 @@ pub(crate) fn collect(
         {
             continue;
         }
+        has_own_notice |= license.as_deref() == Some(&path) || is_notice_path(&path, false);
         notices.push(insert_notice(
             files,
             format!("{output_directory}/{path}"),
@@ -137,24 +129,10 @@ pub(crate) fn collect(
     if let (Some(supplements), Some(package)) = (supplements, supplemental) {
         notices.extend(supplements.collect(package, files));
     }
-    Ok(notices)
+    Ok(if has_own_notice { notices } else { Vec::new() })
 }
 
-fn inherited_value<'a, T>(
-    field: Option<&'a InheritableField<T>>,
-    workspace_value: Option<&'a T>,
-    missing: &'static str,
-) -> Result<Option<&'a T>> {
-    match field {
-        None => Ok(None),
-        Some(InheritableField::Value(value)) => Ok(Some(value)),
-        Some(InheritableField::Inherit(_)) => {
-            workspace_value.map(Some).ok_or_else(|| missing.into())
-        }
-    }
-}
-
-fn archive_path(manifest: &Path, root: &str) -> Result<PathBuf> {
+fn locate_archive(manifest: &Path, root: &str) -> Result<PathBuf> {
     let [package, bucket, src, registry] =
         [1, 2, 3, 4].map(|depth| manifest.ancestors().nth(depth));
     if manifest

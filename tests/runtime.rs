@@ -1,4 +1,4 @@
-use cargo_license_notices::runtime::{LIBRARY_NOTICE, capture_runtime, read_retained};
+use cargo_license_notices::runtime::{self, LIBRARY_NOTICE_NAME, read_retained};
 use serde_json::json;
 use sha2::{Digest, Sha256};
 use std::{
@@ -18,9 +18,9 @@ fn retain_fixture(directory: &Path, version: &str, revision: &str, library: &[u8
         ("COPYRIGHT", b"Copyright notice\r\n".as_slice()),
         ("LICENSE-APACHE", b"Apache license\n"),
         ("LICENSE-MIT", b"MIT license\n"),
-        (LIBRARY_NOTICE, library),
+        (LIBRARY_NOTICE_NAME, library),
     ] {
-        if name != LIBRARY_NOTICE {
+        if name != LIBRARY_NOTICE_NAME {
             fs::write(directory.join(name), bytes).unwrap();
         }
         records.insert(
@@ -56,8 +56,6 @@ fn verifies_retained_originals_and_inventory() {
     assert_eq!(retained.revision(), REVISION);
     assert_eq!(retained.files()["COPYRIGHT"], b"Copyright notice\r\n");
     assert_eq!(retained.files().len(), 4);
-    retained.verify_library_notice(LIBRARY).unwrap();
-    assert!(retained.verify_library_notice(b"Changed").is_err());
 
     fs::write(temp.path().join("COPYRIGHT"), b"Copyright notice!\n").unwrap();
     assert!(read_retained(temp.path()).is_err());
@@ -80,7 +78,6 @@ fn accepts_caller_authenticated_repository_urls() {
         let retained = read_retained(temp.path()).unwrap();
         assert_eq!(retained.files()["provenance.json"], raw.as_bytes());
         assert_eq!(retained.files()["COPYRIGHT"], b"Copyright notice\r\n");
-        retained.verify_library_notice(LIBRARY).unwrap();
     }
 
     let credential = "synthetic-test-credential";
@@ -113,9 +110,7 @@ fn captures_installed_compiler_and_rejects_changed_provenance() {
         assert!(output.status.success(), "{} failed", args.join(" "));
         String::from_utf8(output.stdout).unwrap()
     };
-    let report = compiler_text(["--version", "--verbose"])
-        .replace("\r\n", "\n")
-        .replace('\r', "\n");
+    let report = compiler_text(["--version", "--verbose"]);
     let field = |prefix: &str| {
         report
             .lines()
@@ -131,22 +126,22 @@ fn captures_installed_compiler_and_rejects_changed_provenance() {
     } else {
         sysroot
     });
-    let library = fs::read(sysroot.join("share/doc/rust").join(LIBRARY_NOTICE)).unwrap();
+    let library = fs::read(sysroot.join("share/doc/rust").join(LIBRARY_NOTICE_NAME)).unwrap();
 
     let temp = tempfile::tempdir().unwrap();
     retain_fixture(temp.path(), version, revision, &library);
     let capture = || {
         let retained = read_retained(temp.path()).unwrap();
-        capture_runtime(root, &rustc, retained, None)
+        runtime::collect(root, &rustc, retained, None)
     };
     let runtime = capture().unwrap();
-    assert_eq!(runtime.compiler().report(), report);
+    assert_eq!(runtime.compiler().banner(), report.lines().next().unwrap());
     assert_eq!(runtime.compiler().sysroot(), sysroot);
-    assert_eq!(runtime.files()[LIBRARY_NOTICE], library);
+    assert_eq!(runtime.files()[LIBRARY_NOTICE_NAME], library);
 
     #[cfg(feature = "cli")]
     {
-        use cargo_license_notices::{FileRecord, Manifest, RuntimeRecord};
+        use cargo_license_notices::{FileRecord, RuntimeRecord, SnapshotManifest};
 
         let project = temp.path().join("project");
         fs::create_dir_all(project.join("src")).unwrap();
@@ -185,17 +180,20 @@ fn captures_installed_compiler_and_rejects_changed_provenance() {
 
         let output = project.join("notices");
         let notices = |operation| {
-            command(Path::new(env!("CARGO_BIN_EXE_cargo-license-notices")))
-                .env_remove("RUSTC")
-                .env_remove("CARGO_BUILD_RUSTC")
-                .args([operation, "--runtime"])
-                .arg(temp.path())
-                .arg("--rustc")
-                .arg(&compiler)
-                .arg("--output")
-                .arg(&output)
-                .output()
-                .unwrap()
+            let mut command = command(Path::new(env!("CARGO_BIN_EXE_cargo-license-notices")));
+            command.args([operation, "--runtime"]).arg(temp.path());
+            // Cover both ways to select the compiler.
+            if operation == "check" {
+                command.arg("--snapshot");
+            } else {
+                command
+                    .env_remove("RUSTC")
+                    .env_remove("CARGO_BUILD_RUSTC")
+                    .arg("--rustc")
+                    .arg(&compiler)
+                    .arg("--output");
+            }
+            command.arg(&output).output().unwrap()
         };
         for operation in ["collect", "check"] {
             let result = notices(operation);
@@ -207,7 +205,7 @@ fn captures_installed_compiler_and_rejects_changed_provenance() {
             );
         }
 
-        let manifest: Manifest =
+        let manifest: SnapshotManifest =
             serde_json::from_slice(&fs::read(output.join("manifest.json")).unwrap()).unwrap();
         let files = runtime
             .files()
@@ -224,8 +222,8 @@ fn captures_installed_compiler_and_rejects_changed_provenance() {
             .collect();
         assert_eq!(
             manifest,
-            Manifest {
-                schema_version: 1,
+            SnapshotManifest {
+                schema_version: 2,
                 lock_sha256: hex::encode(Sha256::digest(
                     fs::read(project.join("Cargo.lock")).unwrap()
                 )),
@@ -263,7 +261,7 @@ fn captures_installed_compiler_and_rejects_changed_provenance() {
         capture()
             .unwrap_err()
             .to_string()
-            .contains("differs from the retained notice release and commit")
+            .contains("differs from the retained notices for")
     );
 }
 
@@ -285,7 +283,7 @@ fn captures_linked_rust_library_notice_with_trailing_carriage_return() {
     fs::write(&original, LIBRARY).unwrap();
     let docs = root.join("docs");
     fs::create_dir(&docs).unwrap();
-    symlink(&original, docs.join(LIBRARY_NOTICE)).unwrap();
+    symlink(&original, docs.join(LIBRARY_NOTICE_NAME)).unwrap();
     let sysroot = root.join("sysroot\r");
     let doc = sysroot.join("share/doc");
     fs::create_dir_all(&doc).unwrap();
@@ -308,7 +306,7 @@ esac
     .unwrap();
     fs::set_permissions(&rustc, fs::Permissions::from_mode(0o700)).unwrap();
     let environment = BTreeMap::from([("PATH".into(), root.as_os_str().to_owned())]);
-    let runtime = capture_runtime(
+    let runtime = runtime::collect(
         &root,
         OsStr::new("fixture-rustc"),
         retained,
@@ -319,7 +317,6 @@ esac
         runtime.compiler().banner(),
         format!("rustc {VERSION} (fixture)")
     );
-    assert_eq!(runtime.compiler().report(), report);
     assert_eq!(runtime.compiler().sysroot(), sysroot);
-    assert_eq!(runtime.files()[LIBRARY_NOTICE], LIBRARY);
+    assert_eq!(runtime.files()[LIBRARY_NOTICE_NAME], LIBRARY);
 }
