@@ -33,6 +33,7 @@ jobs:
       # Keep in sync with rust-version in Cargo.toml.
       - if: runner.os == 'Linux'
         run: |
-          mise exec -- rustup toolchain install 1.98 --profile minimal
+          mise exec -- rustup toolchain install 1.98 --profile minimal --target aarch64-apple-darwin,x86_64-pc-windows-msvc
+          mise exec -- cargo +1.98 check --locked --all-targets --target aarch64-apple-darwin --target x86_64-pc-windows-msvc
           mise exec -- cargo +1.98 test --locked
           mise exec -- cargo +1.98 test --locked --no-default-features
