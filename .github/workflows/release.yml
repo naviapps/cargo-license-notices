@@ -15,7 +15,7 @@ jobs:
   publish:
     needs: check
     if: ${{ !cancelled() && (github.event_name == 'workflow_dispatch' || needs.check.result == 'success') }}
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-26.04
     timeout-minutes: 20
     environment: release
     permissions:
@@ -23,13 +23,13 @@ jobs:
       id-token: write
     steps:
       - if: github.event_name == 'push'
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        uses: actions/checkout@v7.0.1
         with:
           persist-credentials: false
       - if: github.event_name == 'push'
-        uses: jdx/mise-action@409a78585f16b1cb5a75497118d8054c35839b01 # v5.6.2
+        uses: jdx/mise-action@v5.9.0
         with:
-          version: "2026.12.15"
+          version: "2026.12.23"
           cache: false
           add_shims_to_path: false
       - name: Check release version
@@ -42,7 +42,7 @@ jobs:
           fi
       - name: Authenticate with crates.io
         id: auth
-        uses: rust-lang/crates-io-auth-action@3268eb413133e2960fa4ae0e963ca76380c54cd9 # v1.0.6
+        uses: rust-lang/crates-io-auth-action@v1.0.6
       - name: Publish to crates.io
         if: github.event_name == 'push'
         run: mise exec -- cargo publish --locked
@@ -51,7 +51,7 @@ jobs:
   github-release:
     if: github.event_name == 'push'
     needs: publish
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-26.04
     timeout-minutes: 5
     permissions:
       contents: write

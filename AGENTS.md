@@ -1,6 +1,6 @@
 # Cargo License Notices
 
-Follow the public contract in [README.md](README.md).
+Follow the public contract in [README.md](README.md) and [docs/REFERENCE.md](docs/REFERENCE.md).
 
 Collect original notices offline from checksummed Cargo registry archives,
 pinned Git commits and the selected Rust compiler. Use Cargo's structured
@@ -16,4 +16,10 @@ Support the declared minimum Rust version and library use without the CLI.
 Verify affected behavior when changing dependency version bounds.
 
 Use the pinned Rust toolchain and `mise run check`.
+
+Create version tags and releases only when asked. For a release, update the
+version in `Cargo.toml`, `Cargo.lock` and the library example of the README,
+commit to `main` and push a matching tag such as `v0.1.2`. The Release workflow
+publishes it.
+
 Write maintained code, comments and documentation in English.
