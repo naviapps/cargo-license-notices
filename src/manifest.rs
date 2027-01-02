@@ -18,6 +18,7 @@ pub struct PackageIdentity {
 /// Where the bytes of a notice came from.
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(tag = "kind", rename_all = "kebab-case")]
+#[non_exhaustive]
 pub enum NoticeOrigin {
     /// A whole file in the registry archive.
     RegistryFile {
@@ -60,6 +61,7 @@ pub struct NoticeRecord {
 
 /// A selected remote package and its notices.
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct PackageRecord {
     /// Locked package.
     #[serde(flatten)]
@@ -73,6 +75,7 @@ pub struct PackageRecord {
 
 /// The Rust release whose runtime notices are included.
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct RuntimeRecord {
     /// Rust release.
     pub version: String,
@@ -105,6 +108,7 @@ impl FileRecord {
 
 /// The inventory that a snapshot stores as `manifest.json`.
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct SnapshotManifest {
     /// Format version, currently 2.
     pub schema_version: u32,

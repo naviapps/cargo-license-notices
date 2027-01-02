@@ -91,7 +91,8 @@ Notices in Git can be links to files or license directories in the pinned tree. 
 broken link fails the run. Links to other directories are not followed.
 
 Each package needs a notice of its own, not necessarily a license text. A notice for
-bundled code in a subdirectory does not count.
+bundled code in a subdirectory does not count. An entry in the supplemental catalog
+counts, whatever it selects, so check that it covers the package itself.
 
 ### Supported sources
 

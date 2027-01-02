@@ -141,7 +141,7 @@ fn captures_installed_compiler_and_rejects_changed_provenance() {
 
     #[cfg(feature = "cli")]
     {
-        use cargo_license_notices::{FileRecord, RuntimeRecord, SnapshotManifest};
+        use cargo_license_notices::{FileRecord, SnapshotManifest};
 
         let project = temp.path().join("project");
         fs::create_dir_all(project.join("src")).unwrap();
@@ -220,21 +220,18 @@ fn captures_installed_compiler_and_rejects_changed_provenance() {
                 (path, record)
             })
             .collect();
+        assert_eq!(manifest.schema_version, 2);
         assert_eq!(
-            manifest,
-            SnapshotManifest {
-                schema_version: 2,
-                lock_sha256: hex::encode(Sha256::digest(
-                    fs::read(project.join("Cargo.lock")).unwrap()
-                )),
-                packages: Vec::new(),
-                runtime: Some(RuntimeRecord {
-                    version: version.into(),
-                    revision: revision.into(),
-                }),
-                files,
-            }
+            manifest.lock_sha256,
+            hex::encode(Sha256::digest(
+                fs::read(project.join("Cargo.lock")).unwrap()
+            ))
         );
+        assert!(manifest.packages.is_empty());
+        let recorded = manifest.runtime.unwrap();
+        assert_eq!(recorded.version, version);
+        assert_eq!(recorded.revision, revision);
+        assert_eq!(manifest.files, files);
 
         let copyright = output.join("runtime/COPYRIGHT");
         let mut changed = fs::read(&copyright).unwrap();
